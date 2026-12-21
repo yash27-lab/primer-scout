@@ -373,6 +373,7 @@ pub fn scan_references_with_settings(
     }
 
     validate_primers(primers)?;
+    validate_reference_paths(references)?;
     let mut merged_hits = Vec::new();
     let mut summary_acc = vec![SummaryAccumulator::default(); primers.len()];
     let mut total_hits = 0u64;
@@ -878,6 +879,18 @@ fn validate_primers(primers: &[Primer]) -> Result<()> {
         primer.validate()?;
         if !names.insert(primer.name.as_str()) {
             bail!("duplicate primer name '{}'", primer.name);
+        }
+    }
+    Ok(())
+}
+
+fn validate_reference_paths(references: &[PathBuf]) -> Result<()> {
+    let mut seen = HashSet::new();
+    for reference in references {
+        let resolved = std::fs::canonicalize(reference)
+            .with_context(|| format!("cannot resolve reference '{}'", reference.display()))?;
+        if !seen.insert(resolved) {
+            bail!("duplicate reference input '{}'", reference.display());
         }
     }
     Ok(())

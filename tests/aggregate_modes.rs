@@ -214,3 +214,14 @@ fn reference_policies_keep_legacy_behavior_and_handling_of_unknown_symbols_expli
         1
     );
 }
+
+#[test]
+fn repeated_reference_paths_do_not_silently_double_counts() {
+    use primer_scout::scan_references_summary;
+    let path = std::path::PathBuf::from("data/demo.fa");
+    let alias = std::path::PathBuf::from("data/./demo.fa");
+    let primer = Primer::from_name_and_sequence("fixture", "ATGC").unwrap();
+    let error =
+        scan_references_summary(&[path, alias], &[primer], &ScanOptions::default()).unwrap_err();
+    assert!(error.to_string().contains("duplicate reference input"));
+}
