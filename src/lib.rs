@@ -538,6 +538,7 @@ fn scan_reference_file(
     let mut line_index = 0usize;
     let mut contig_name: Option<String> = None;
     let mut saw_record = false;
+    let mut contig_names = HashSet::new();
     let mut sequence = String::new();
     let mut collected_hits = Vec::new();
     let mut summary_acc = vec![SummaryAccumulator::default(); primers.len()];
@@ -572,6 +573,21 @@ fn scan_reference_file(
         };
         let trimmed = raw.trim_end_matches(['\n', '\r']).trim();
         if let Some(header) = trimmed.strip_prefix('>') {
+            let name = parse_contig_name(header).with_context(|| {
+                format!(
+                    "invalid FASTA header at line {} in '{}'",
+                    line_index,
+                    reference.display()
+                )
+            })?;
+            if !contig_names.insert(name.clone()) {
+                bail!(
+                    "duplicate FASTA contig '{}' at line {} in '{}'",
+                    name,
+                    line_index,
+                    reference.display()
+                );
+            }
             saw_record = true;
             if let Some(current_contig) = contig_name.take() {
                 let contig_result =
@@ -583,13 +599,7 @@ fn scan_reference_file(
                 }
                 sequence.clear();
             }
-            contig_name = Some(parse_contig_name(header).with_context(|| {
-                format!(
-                    "invalid FASTA header at line {} in '{}'",
-                    line_index,
-                    reference.display()
-                )
-            })?);
+            contig_name = Some(name);
         } else if !trimmed.is_empty() {
             if contig_name.is_none() {
                 bail!(
@@ -1364,6 +1374,13 @@ mod tests {
         assert_eq!(parse_contig_name("chr1 description").unwrap(), "chr1");
         let primer = Primer::from_name_and_sequence("p", "ATGC").unwrap();
         assert!(scan_sequence("ATGC", "chr\t1", &[primer], &ScanOptions::default()).is_err());
+    }
+
+    #[test]
+    fn duplicate_contig_names_are_not_ambiguous_output_coordinates() {
+        let error = fasta_text(">same one\nATGC\n>same two\nATGC\n").unwrap_err();
+        assert!(error.to_string().contains("duplicate FASTA contig"));
+        assert!(error.to_string().contains("line 3"));
     }
 
     #[test]
