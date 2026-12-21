@@ -115,12 +115,25 @@ pub enum ScanDetail {
     Summary,
 }
 
+/// Controls how reference symbols are interpreted without changing query normalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReferencePolicy {
+    /// Preserve the existing IUPAC intersection rule and treat unknown ASCII symbols as N.
+    #[default]
+    Compatible,
+    /// Reject reference symbols outside the supported IUPAC alphabet.
+    Strict,
+    /// Count non-concrete reference symbols as mismatches.
+    Concrete,
+}
+
 /// Controls which result rows are retained and optionally bounds detailed hits.
 /// Aggregate scans never allocate hit rows and are not subject to the collection limit.
 #[derive(Debug, Clone)]
 pub struct ScanSettings {
     pub detail: ScanDetail,
     pub max_hits: Option<usize>,
+    pub reference_policy: ReferencePolicy,
 }
 
 impl Default for ScanSettings {
@@ -128,6 +141,7 @@ impl Default for ScanSettings {
         Self {
             detail: ScanDetail::Hits,
             max_hits: None,
+            reference_policy: ReferencePolicy::Compatible,
         }
     }
 }
@@ -178,6 +192,7 @@ struct ScanRun<'a> {
     options: &'a ScanOptions,
     detail: ScanDetail,
     budget: HitBudget,
+    reference_policy: ReferencePolicy,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -366,6 +381,7 @@ pub fn scan_references_with_settings(
         options,
         detail: settings.detail,
         budget: HitBudget::new(settings.max_hits),
+        reference_policy: settings.reference_policy,
     };
     for reference in references {
         let file_result = scan_reference_file(reference, primers, &run)?;
@@ -463,6 +479,7 @@ pub fn scan_sequence_with_settings(
         options,
         detail: settings.detail,
         budget: HitBudget::new(settings.max_hits),
+        reference_policy: settings.reference_policy,
     };
     let mut contig = scan_contig("in-memory", contig_name, sequence, primers, &run)?;
     sort_hits(&mut contig.hits);
@@ -631,7 +648,8 @@ fn scan_contig(
     }
     let sequence_bytes: Option<Vec<u8>> =
         (run.detail == ScanDetail::Hits).then(|| sequence.bytes().map(normalize_base).collect());
-    let sequence_masks: Vec<u8> = sequence.bytes().map(mask_or_unknown).collect();
+    let sequence_masks = reference_masks(sequence, run.reference_policy)
+        .with_context(|| format!("invalid reference contig '{contig_name}' in '{file_name}'"))?;
 
     if sequence_masks.is_empty() {
         return Ok(ContigScanResult {
@@ -976,8 +994,26 @@ fn normalize_base(base: u8) -> u8 {
     }
 }
 
-fn mask_or_unknown(base: u8) -> u8 {
-    iupac_mask(base).unwrap_or(0b1111)
+fn reference_masks(sequence: &str, policy: ReferencePolicy) -> Result<Vec<u8>> {
+    sequence
+        .bytes()
+        .enumerate()
+        .map(|(offset, base)| {
+            let mask = iupac_mask(base);
+            match policy {
+                ReferencePolicy::Compatible => Ok(mask.unwrap_or(0b1111)),
+                ReferencePolicy::Strict => mask.with_context(|| {
+                    format!(
+                        "unsupported reference base '{}' at offset {offset}",
+                        base as char
+                    )
+                }),
+                ReferencePolicy::Concrete => {
+                    Ok(mask.filter(|value| value.is_power_of_two()).unwrap_or(0))
+                }
+            }
+        })
+        .collect()
 }
 
 fn complement_base(base: u8) -> Option<u8> {
@@ -1153,6 +1189,7 @@ mod tests {
                 },
                 detail: ScanDetail::Hits,
                 budget: HitBudget::new(None),
+                reference_policy: ReferencePolicy::Compatible,
             },
         )
         .expect("scan contig");
