@@ -2,11 +2,11 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use serde::Serialize;
 use std::ffi::OsString;
-use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
+use crate::output_file::publish_new_output;
 use crate::{
     PrimerSummary, ReferencePolicy, ScanDetail, ScanOptions, ScanSettings, load_primers,
     scan_references_with_settings,
@@ -88,12 +88,7 @@ fn execute(cli: Cli) -> Result<()> {
     })?;
 
     if let Some(path) = output_path {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .with_context(|| format!("cannot create output '{}'", path.display()))?;
-        return emit_result(&mut BufWriter::new(file), &scan, &cli);
+        return publish_new_output(path, |writer| emit_result(writer, &scan, &cli));
     }
     let mut out = BufWriter::new(io::stdout().lock());
     let output = emit_result(&mut out, &scan, &cli);

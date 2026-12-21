@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub mod cli;
 pub mod console;
+mod output_file;
 pub mod splash;
 pub mod update;
 
