@@ -193,7 +193,7 @@ fn handle_message(message: String, entries: &mut Vec<Entry>) {
         return;
     }
 
-    if let Some(scan_args) = message.strip_prefix("/scan") {
+    if let Some(scan_args) = command_remainder(&message, "/scan") {
         let arg_str = scan_args.trim();
         if arg_str.is_empty() {
             entries.push(Entry {
@@ -323,17 +323,23 @@ fn dispatch_scan_args(args: Result<Vec<String>, String>, entries: &mut Vec<Entry
     }
 }
 
+fn command_remainder<'a>(message: &'a str, command: &str) -> Option<&'a str> {
+    let rest = message.strip_prefix(command)?;
+    (rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace))
+        .then_some(rest.trim_start())
+}
+
 fn parse_direct_scan_args(message: &str) -> Option<Result<Vec<String>, String>> {
     let trimmed = message.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    if let Some(rest) = trimmed.strip_prefix("primer-scout") {
+    if let Some(rest) = command_remainder(trimmed, "primer-scout") {
         return Some(parse_cli_args(rest.trim()));
     }
 
-    if let Some(rest) = trimmed.strip_prefix("primer ") {
+    if let Some(rest) = command_remainder(trimmed, "primer") {
         let rest = rest.trim();
         if rest.starts_with('-') {
             return Some(parse_cli_args(rest));
@@ -341,10 +347,6 @@ fn parse_direct_scan_args(message: &str) -> Option<Result<Vec<String>, String>> 
     }
 
     if trimmed.starts_with('-') {
-        return Some(parse_cli_args(trimmed));
-    }
-
-    if trimmed.contains("--primers") || trimmed.contains("--reference") {
         return Some(parse_cli_args(trimmed));
     }
 
@@ -807,6 +809,19 @@ mod tests {
         );
         assert_eq!(parse_cli_args(r#""" "a\"b""#).unwrap(), vec!["", "a\"b"]);
         assert!(parse_cli_args("'unfinished").is_err());
+    }
+
+    #[test]
+    fn console_recognizes_commands_only_at_token_boundaries() {
+        assert!(command_remainder("/scanner", "/scan").is_none());
+        assert!(parse_direct_scan_args("primer-scout-helper --reference fixture.fa").is_none());
+        assert!(parse_direct_scan_args("text mentioning --reference").is_none());
+        assert_eq!(
+            parse_direct_scan_args("primer-scout --count-only")
+                .unwrap()
+                .unwrap(),
+            vec!["--count-only"]
+        );
     }
 
     #[test]
