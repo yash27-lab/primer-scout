@@ -7,6 +7,7 @@ use std::env;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub mod cli;
 pub mod console;
@@ -109,14 +110,67 @@ impl Default for ScanOptions {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScanDetail {
+pub enum ScanDetail {
     Hits,
     Summary,
+}
+
+/// Controls which result rows are retained and optionally bounds detailed hits.
+/// Aggregate scans never allocate hit rows and are not subject to the collection limit.
+#[derive(Debug, Clone)]
+pub struct ScanSettings {
+    pub detail: ScanDetail,
+    pub max_hits: Option<usize>,
+}
+
+impl Default for ScanSettings {
+    fn default() -> Self {
+        Self {
+            detail: ScanDetail::Hits,
+            max_hits: None,
+        }
+    }
+}
+
+enum HitBudget {
+    Unlimited,
+    Limited {
+        limit: usize,
+        remaining: AtomicUsize,
+    },
+}
+
+impl HitBudget {
+    fn new(limit: Option<usize>) -> Self {
+        match limit {
+            Some(limit) => Self::Limited {
+                limit,
+                remaining: AtomicUsize::new(limit),
+            },
+            None => Self::Unlimited,
+        }
+    }
+    fn reserve(&self) -> Result<()> {
+        if let Self::Limited { limit, remaining } = self {
+            if remaining
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(1)
+                })
+                .is_err()
+            {
+                bail!(
+                    "hit collection limit of {limit} exceeded; use a summary-only scan or raise the limit"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 struct ScanRun<'a> {
     options: &'a ScanOptions,
     detail: ScanDetail,
+    budget: HitBudget,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -263,7 +317,7 @@ pub fn scan_references(
     primers: &[Primer],
     options: &ScanOptions,
 ) -> Result<ScanResult> {
-    scan_references_with_detail(references, primers, options, ScanDetail::Hits)
+    scan_references_with_settings(references, primers, options, &ScanSettings::default())
 }
 
 /// Aggregate all references without storing individual matching windows.
@@ -272,14 +326,22 @@ pub fn scan_references_summary(
     primers: &[Primer],
     options: &ScanOptions,
 ) -> Result<ScanResult> {
-    scan_references_with_detail(references, primers, options, ScanDetail::Summary)
+    scan_references_with_settings(
+        references,
+        primers,
+        options,
+        &ScanSettings {
+            detail: ScanDetail::Summary,
+            ..ScanSettings::default()
+        },
+    )
 }
 
-fn scan_references_with_detail(
+pub fn scan_references_with_settings(
     references: &[PathBuf],
     primers: &[Primer],
     options: &ScanOptions,
-    detail: ScanDetail,
+    settings: &ScanSettings,
 ) -> Result<ScanResult> {
     if references.is_empty() {
         bail!("no reference files supplied");
@@ -293,7 +355,11 @@ fn scan_references_with_detail(
     let mut summary_acc = vec![SummaryAccumulator::default(); primers.len()];
     let mut total_hits = 0u64;
 
-    let run = ScanRun { options, detail };
+    let run = ScanRun {
+        options,
+        detail: settings.detail,
+        budget: HitBudget::new(settings.max_hits),
+    };
     for reference in references {
         let file_result = scan_reference_file(reference, primers, &run)?;
         total_hits += file_result.total_hits;
@@ -352,7 +418,13 @@ pub fn scan_sequence(
     primers: &[Primer],
     options: &ScanOptions,
 ) -> Result<ScanResult> {
-    scan_sequence_with_detail(sequence, contig_name, primers, options, ScanDetail::Hits)
+    scan_sequence_with_settings(
+        sequence,
+        contig_name,
+        primers,
+        options,
+        &ScanSettings::default(),
+    )
 }
 
 /// Scan a sequence without retaining individual hit rows. The summary and total
@@ -363,15 +435,24 @@ pub fn scan_sequence_summary(
     primers: &[Primer],
     options: &ScanOptions,
 ) -> Result<ScanResult> {
-    scan_sequence_with_detail(sequence, contig_name, primers, options, ScanDetail::Summary)
+    scan_sequence_with_settings(
+        sequence,
+        contig_name,
+        primers,
+        options,
+        &ScanSettings {
+            detail: ScanDetail::Summary,
+            ..ScanSettings::default()
+        },
+    )
 }
 
-fn scan_sequence_with_detail(
+pub fn scan_sequence_with_settings(
     sequence: &str,
     contig_name: &str,
     primers: &[Primer],
     options: &ScanOptions,
-    detail: ScanDetail,
+    settings: &ScanSettings,
 ) -> Result<ScanResult> {
     if primers.is_empty() {
         bail!("no primers supplied");
@@ -388,7 +469,11 @@ fn scan_sequence_with_detail(
         );
     }
 
-    let run = ScanRun { options, detail };
+    let run = ScanRun {
+        options,
+        detail: settings.detail,
+        budget: HitBudget::new(settings.max_hits),
+    };
     let contig = scan_contig("in-memory", contig_name, sequence, primers, &run)?;
 
     let mut summary = primers
@@ -611,7 +696,8 @@ fn scan_primer_in_contig(
         contig_name,
         &mut summary,
         &mut hits,
-    );
+        &run.budget,
+    )?;
 
     if run.options.scan_reverse_complement && !primer.is_palindromic {
         scan_orientation(
@@ -625,7 +711,8 @@ fn scan_primer_in_contig(
             contig_name,
             &mut summary,
             &mut hits,
-        );
+            &run.budget,
+        )?;
     }
 
     if summary.total_hits > 0 {
@@ -651,7 +738,8 @@ fn scan_orientation(
     contig_name: &str,
     summary: &mut SummaryAccumulator,
     hits: &mut Vec<Hit>,
-) {
+    budget: &HitBudget,
+) -> Result<()> {
     let window_len = query_masks.len();
     let last_start = sequence_masks.len() - window_len;
 
@@ -678,6 +766,7 @@ fn scan_orientation(
             }
 
             if let Some(bytes) = sequence_bytes {
+                budget.reserve()?;
                 hits.push(Hit {
                     file: file_name.to_string(),
                     contig: contig_name.to_string(),
@@ -693,6 +782,7 @@ fn scan_orientation(
             }
         }
     }
+    Ok(())
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1021,6 +1111,7 @@ mod tests {
                     scan_reverse_complement: false,
                 },
                 detail: ScanDetail::Hits,
+                budget: HitBudget::new(None),
             },
         )
         .expect("scan contig");

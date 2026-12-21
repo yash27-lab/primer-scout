@@ -60,3 +60,42 @@ fn file_aggregation_preserves_counts_across_contigs_and_references() {
     }
     std::fs::remove_dir(root).unwrap();
 }
+
+#[test]
+fn detailed_hit_budget_is_shared_across_primers_and_does_not_limit_aggregation() {
+    use primer_scout::{ScanDetail, ScanSettings, scan_sequence_with_settings};
+    let primers = [
+        Primer::from_name_and_sequence("a", "A").unwrap(),
+        Primer::from_name_and_sequence("b", "A").unwrap(),
+    ];
+    let options = ScanOptions {
+        max_mismatches: 0,
+        scan_reverse_complement: false,
+    };
+    let capped = ScanSettings {
+        detail: ScanDetail::Hits,
+        max_hits: Some(3),
+    };
+    let error =
+        scan_sequence_with_settings("AA", "fixture", &primers, &options, &capped).unwrap_err();
+    assert!(error.to_string().contains("limit of 3"));
+    let allowed = ScanSettings {
+        max_hits: Some(4),
+        ..capped.clone()
+    };
+    assert_eq!(
+        scan_sequence_with_settings("AA", "fixture", &primers, &options, &allowed)
+            .unwrap()
+            .hits
+            .len(),
+        4
+    );
+    let aggregate = ScanSettings {
+        detail: ScanDetail::Summary,
+        max_hits: Some(0),
+    };
+    let result =
+        scan_sequence_with_settings("AA", "fixture", &primers, &options, &aggregate).unwrap();
+    assert_eq!(result.total_hits, 4);
+    assert!(result.hits.is_empty());
+}
