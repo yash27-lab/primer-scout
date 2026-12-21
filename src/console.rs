@@ -52,19 +52,23 @@ struct Entry {
 
 pub fn run(command_name: &str, update_info: Option<&UpdateInfo>) -> io::Result<()> {
     let history_path = resolve_history_path();
-    let (mut entries, save_enabled) = match load_entries(&history_path) {
-        Ok(entries) => (entries, true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (Vec::new(), true),
-        Err(_) => {
-            let mut entries = Vec::new();
-            push_beginner_banner(&mut entries);
-            entries.push(Entry {
-                role: Role::System,
-                text: "Saved history could not be read. This session will not overwrite it.".into(),
-            });
-            (entries, false)
-        }
-    };
+    let (mut entries, save_enabled) =
+        match validate_history_location(&default_history_dir(), &history_path)
+            .and_then(|()| load_entries(&history_path))
+        {
+            Ok(entries) => (entries, true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (Vec::new(), true),
+            Err(_) => {
+                let mut entries = Vec::new();
+                push_beginner_banner(&mut entries);
+                entries.push(Entry {
+                    role: Role::System,
+                    text: "Saved history could not be read. This session will not overwrite it."
+                        .into(),
+                });
+                (entries, false)
+            }
+        };
     if entries.is_empty() {
         push_beginner_banner(&mut entries);
     } else if save_enabled {
@@ -112,7 +116,7 @@ pub fn run(command_name: &str, update_info: Option<&UpdateInfo>) -> io::Result<(
                 .to_string(),
             });
             if save_enabled {
-                save_entries(&history_path, &entries)?;
+                save_session_history(&history_path, &entries)?;
             }
             break;
         }
@@ -145,7 +149,7 @@ pub fn run(command_name: &str, update_info: Option<&UpdateInfo>) -> io::Result<(
                         .to_string(),
                     });
                     if save_enabled {
-                        save_entries(&history_path, &entries)?;
+                        save_session_history(&history_path, &entries)?;
                     }
                     break;
                 }
@@ -153,7 +157,7 @@ pub fn run(command_name: &str, update_info: Option<&UpdateInfo>) -> io::Result<(
                 handle_message(submitted, &mut entries);
                 trim_entries(&mut entries, MAX_HISTORY_ITEMS);
                 if save_enabled {
-                    save_entries(&history_path, &entries)?;
+                    save_session_history(&history_path, &entries)?;
                 }
             }
             _ => {}
@@ -751,7 +755,10 @@ fn resolve_history_path() -> PathBuf {
 }
 
 fn default_history_dir() -> PathBuf {
-    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let home = env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+        .unwrap_or_else(|| ".".into());
     PathBuf::from(home).join(HISTORY_DIR_NAME)
 }
 
@@ -761,6 +768,12 @@ fn sanitize_history_override(base_dir: &Path, raw: &str) -> Option<PathBuf> {
         return None;
     }
 
+    if candidate
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return None;
+    }
     if candidate.is_absolute() {
         return candidate.starts_with(base_dir).then_some(candidate);
     }
@@ -775,6 +788,43 @@ fn sanitize_history_override(base_dir: &Path, raw: &str) -> Option<PathBuf> {
     }
 
     Some(base_dir.join(candidate))
+}
+
+fn validate_history_location(base: &Path, path: &Path) -> io::Result<()> {
+    let relative = path.strip_prefix(base).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "history path is outside its directory",
+        )
+    })?;
+    if relative.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "history path must name a file",
+        ));
+    }
+    let mut current = base.to_path_buf();
+    reject_symlink(&current)?;
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => {
+                current.push(name);
+                reject_symlink(&current)?;
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "invalid history path component",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn save_session_history(path: &Path, entries: &[Entry]) -> io::Result<()> {
+    validate_history_location(&default_history_dir(), path)?;
+    save_entries(path, entries)
 }
 
 fn load_entries(path: &Path) -> io::Result<Vec<Entry>> {
@@ -986,6 +1036,30 @@ mod tests {
         let base = PathBuf::from("/tmp/user/.primer-scout");
         let path = sanitize_history_override(&base, "../secrets.txt");
         assert!(path.is_none());
+    }
+
+    #[test]
+    fn absolute_session_override_cannot_escape_with_parent_components() {
+        let base = PathBuf::from("/tmp/user/.primer-scout");
+        assert!(sanitize_history_override(&base, "/tmp/user/.primer-scout/../notes.txt").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_history_symlinks_are_rejected_before_reads_or_writes() {
+        let root =
+            std::env::temp_dir().join(format!("primer_history_symlink_{}", std::process::id()));
+        let base = root.join("history");
+        let outside = root.join("outside");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let link = base.join("redirect");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(validate_history_location(&base, &link.join("notes.ndjson")).is_err());
+        fs::remove_file(link).unwrap();
+        fs::remove_dir(base).unwrap();
+        fs::remove_dir(outside).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]
