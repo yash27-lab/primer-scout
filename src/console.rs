@@ -1,3 +1,4 @@
+use crate::output_file::temporary_sibling;
 use crate::update::UpdateInfo;
 use crossterm::cursor::MoveTo;
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
@@ -10,7 +11,7 @@ use crossterm::{execute, queue};
 use serde::{Deserialize, Serialize};
 use std::cmp::min;
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -863,43 +864,47 @@ fn load_entries(path: &Path) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
+fn history_rows(entries: &[Entry], byte_limit: u64) -> io::Result<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut written = 0u64;
+    for entry in entries.iter().rev().take(MAX_HISTORY_ITEMS) {
+        let line = serde_json::to_string(entry)
+            .map_err(|error| io::Error::other(format!("serialize history failed: {error}")))?;
+        let size = line.len() as u64 + 1;
+        if written.saturating_add(size) > byte_limit {
+            if rows.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "latest history entry exceeds size limit",
+                ));
+            }
+            break;
+        }
+        written += size;
+        rows.push(line);
+    }
+    rows.reverse();
+    Ok(rows)
+}
+
 fn save_entries(path: &Path, entries: &[Entry]) -> io::Result<()> {
+    let rows = history_rows(entries, MAX_HISTORY_BYTES)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
         secure_directory_permissions(parent)?;
     }
     reject_symlink(path)?;
-    let mut file = open_history_file(path)?;
-    for entry in entries {
-        let line = serde_json::to_string(entry)
-            .map_err(|e| io::Error::other(format!("serialize history failed: {e}")))?;
+    let (temporary, mut file) = temporary_sibling(path)?;
+    for line in rows {
         writeln!(file, "{line}")?;
     }
     file.flush()?;
+    file.sync_all()?;
+    drop(file);
+    reject_symlink(path)?;
+    fs::rename(temporary.path(), path)?;
     secure_file_permissions(path)?;
     Ok(())
-}
-
-fn open_history_file(path: &Path) -> io::Result<fs::File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)
-    }
-    #[cfg(not(unix))]
-    {
-        OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(path)
-    }
 }
 
 fn reject_symlink(path: &Path) -> io::Result<()> {
@@ -1010,6 +1015,53 @@ mod tests {
                 .unwrap(),
             vec!["--count-only"]
         );
+    }
+
+    #[test]
+    fn history_serialization_keeps_the_newest_rows_within_the_byte_budget() {
+        let entries = [
+            Entry {
+                role: Role::User,
+                text: "first".into(),
+            },
+            Entry {
+                role: Role::Assistant,
+                text: "second".into(),
+            },
+        ];
+        let newest = serde_json::to_string(&entries[1]).unwrap();
+        assert_eq!(
+            history_rows(&entries, newest.len() as u64 + 1).unwrap(),
+            vec![newest]
+        );
+    }
+
+    #[test]
+    fn atomic_history_replacement_leaves_only_the_complete_snapshot() {
+        let root =
+            std::env::temp_dir().join(format!("primer_atomic_history_{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let file = root.join("history.ndjson");
+        save_entries(
+            &file,
+            &[Entry {
+                role: Role::User,
+                text: "old".into(),
+            }],
+        )
+        .unwrap();
+        save_entries(
+            &file,
+            &[Entry {
+                role: Role::Assistant,
+                text: "new".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(load_entries(&file).unwrap()[0].text, "new");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]
