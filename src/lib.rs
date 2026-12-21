@@ -228,7 +228,7 @@ pub struct ScanResult {
 
 pub fn load_primers(path: &Path) -> Result<Vec<Primer>> {
     let mut reader = open_reader(path)?;
-    let mut line = String::new();
+    let mut line = Vec::new();
     let mut primers = Vec::new();
     let mut names = HashSet::new();
     let mut delimiter: Option<char> = None;
@@ -272,10 +272,17 @@ pub fn load_primers(path: &Path) -> Result<Vec<Primer>> {
             );
         }
 
+        let text = std::str::from_utf8(&line).with_context(|| {
+            format!(
+                "invalid UTF-8 at line {} in '{}'",
+                line_index,
+                path.display()
+            )
+        })?;
         let raw = if line_index == 1 {
-            line.strip_prefix('\u{feff}').unwrap_or(&line)
+            text.strip_prefix('\u{feff}').unwrap_or(text)
         } else {
-            &line
+            text
         };
         let trimmed = raw.trim_end_matches(['\n', '\r']).trim_matches(' ');
         if trimmed.trim().is_empty() || trimmed.trim_start().starts_with('#') {
@@ -535,7 +542,7 @@ fn scan_reference_file(
 ) -> Result<FileScanResult> {
     let mut reader = open_reader(reference)?;
     let file_name = reference.display().to_string();
-    let mut line = String::new();
+    let mut line = Vec::new();
     let mut line_index = 0usize;
     let mut contig_name: Option<String> = None;
     let mut saw_record = false;
@@ -567,10 +574,17 @@ fn scan_reference_file(
             );
         }
 
+        let text = std::str::from_utf8(&line).with_context(|| {
+            format!(
+                "invalid UTF-8 at line {} in '{}'",
+                line_index,
+                reference.display()
+            )
+        })?;
         let raw = if line_index == 1 {
-            line.strip_prefix('\u{feff}').unwrap_or(&line)
+            text.strip_prefix('\u{feff}').unwrap_or(text)
         } else {
-            &line
+            text
         };
         let trimmed = raw.trim_end_matches(['\n', '\r']).trim();
         if let Some(header) = trimmed.strip_prefix('>') {
@@ -928,10 +942,12 @@ fn open_reader(path: &Path) -> Result<Box<dyn BufRead + Send>> {
 
 fn read_line_bounded(
     reader: &mut dyn BufRead,
-    line: &mut String,
+    line: &mut Vec<u8>,
     limit: usize,
 ) -> std::io::Result<usize> {
-    reader.take(limit.saturating_add(1) as u64).read_line(line)
+    reader
+        .take(limit.saturating_add(1) as u64)
+        .read_until(b'\n', line)
 }
 
 fn infer_delimiter(line: &str) -> char {
@@ -1374,10 +1390,19 @@ mod tests {
     #[test]
     fn bounded_line_read_stops_before_consuming_an_oversized_line() {
         let mut input = std::io::Cursor::new(vec![b'A'; 1_000]);
-        let mut line = String::new();
+        let mut line = Vec::new();
         assert_eq!(read_line_bounded(&mut input, &mut line, 8).unwrap(), 9);
         assert_eq!(line.len(), 9);
         assert_eq!(input.position(), 9);
+    }
+
+    #[test]
+    fn bounded_read_reports_oversize_before_interpreting_partial_utf8() {
+        let mut input = std::io::Cursor::new(vec![b'A', 0xc3, 0xa9, b'\n']);
+        let mut line = Vec::new();
+        assert_eq!(read_line_bounded(&mut input, &mut line, 1).unwrap(), 2);
+        assert_eq!(input.position(), 2);
+        assert!(std::str::from_utf8(&line).is_err());
     }
 
     #[test]
