@@ -1,3 +1,4 @@
+use crate::output_file::temporary_sibling;
 use crate::update::UpdateInfo;
 use crossterm::cursor::MoveTo;
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
@@ -10,13 +11,16 @@ use crossterm::{execute, queue};
 use serde::{Deserialize, Serialize};
 use std::cmp::min;
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 const MAX_HISTORY_ITEMS: usize = 300;
+const MAX_CONSOLE_CAPTURE_BYTES: usize = 64 * 1024;
+const MAX_HISTORY_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_COMMAND_BYTES: usize = 16 * 1024;
 const MAX_RENDERED_ITEMS: usize = 120;
 const HISTORY_DIR_NAME: &str = ".primer-scout";
 const HISTORY_FILE_NAME: &str = "console_history.ndjson";
@@ -49,11 +53,26 @@ struct Entry {
 
 pub fn run(command_name: &str, update_info: Option<&UpdateInfo>) -> io::Result<()> {
     let history_path = resolve_history_path();
-    let mut entries = load_entries(&history_path).unwrap_or_default();
-
+    let (mut entries, save_enabled) =
+        match validate_history_location(&default_history_dir(), &history_path)
+            .and_then(|()| load_entries(&history_path))
+        {
+            Ok(entries) => (entries, true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (Vec::new(), true),
+            Err(_) => {
+                let mut entries = Vec::new();
+                push_beginner_banner(&mut entries);
+                entries.push(Entry {
+                    role: Role::System,
+                    text: "Saved history could not be read. This session will not overwrite it."
+                        .into(),
+                });
+                (entries, false)
+            }
+        };
     if entries.is_empty() {
         push_beginner_banner(&mut entries);
-    } else {
+    } else if save_enabled {
         entries.push(Entry {
             role: Role::System,
             text: "Previous session restored.".to_string(),
@@ -90,15 +109,24 @@ pub fn run(command_name: &str, update_info: Option<&UpdateInfo>) -> io::Result<(
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             entries.push(Entry {
                 role: Role::System,
-                text: "Session saved. Bye.".to_string(),
+                text: if save_enabled {
+                    "Session saved. Bye."
+                } else {
+                    "Existing history kept. Bye."
+                }
+                .to_string(),
             });
-            save_entries(&history_path, &entries)?;
+            if save_enabled {
+                save_session_history(&history_path, &entries)?;
+            }
             break;
         }
 
         match key.code {
             KeyCode::Char(ch) => {
-                input.push(ch);
+                if input.len().saturating_add(ch.len_utf8()) <= MAX_COMMAND_BYTES {
+                    input.push(ch);
+                }
             }
             KeyCode::Backspace => {
                 input.pop();
@@ -114,15 +142,24 @@ pub fn run(command_name: &str, update_info: Option<&UpdateInfo>) -> io::Result<(
                 if submitted == "x" || submitted.eq_ignore_ascii_case("/exit") {
                     entries.push(Entry {
                         role: Role::System,
-                        text: "Session saved. Bye.".to_string(),
+                        text: if save_enabled {
+                            "Session saved. Bye."
+                        } else {
+                            "Existing history kept. Bye."
+                        }
+                        .to_string(),
                     });
-                    save_entries(&history_path, &entries)?;
+                    if save_enabled {
+                        save_session_history(&history_path, &entries)?;
+                    }
                     break;
                 }
 
                 handle_message(submitted, &mut entries);
                 trim_entries(&mut entries, MAX_HISTORY_ITEMS);
-                save_entries(&history_path, &entries)?;
+                if save_enabled {
+                    save_session_history(&history_path, &entries)?;
+                }
             }
             _ => {}
         }
@@ -193,7 +230,7 @@ fn handle_message(message: String, entries: &mut Vec<Entry>) {
         return;
     }
 
-    if let Some(scan_args) = message.strip_prefix("/scan") {
+    if let Some(scan_args) = command_remainder(&message, "/scan") {
         let arg_str = scan_args.trim();
         if arg_str.is_empty() {
             entries.push(Entry {
@@ -203,12 +240,12 @@ fn handle_message(message: String, entries: &mut Vec<Entry>) {
             return;
         }
 
-        run_scan_with_args(parse_cli_args(arg_str), entries);
+        dispatch_scan_args(parse_cli_args(arg_str), entries);
         return;
     }
 
     if let Some(args) = parse_direct_scan_args(&message) {
-        run_scan_with_args(args, entries);
+        dispatch_scan_args(args, entries);
         return;
     }
 
@@ -263,24 +300,83 @@ fn push_examples(entries: &mut Vec<Entry>) {
     });
 }
 
-fn parse_cli_args(arg_str: &str) -> Vec<String> {
-    arg_str
-        .split_whitespace()
-        .map(ToOwned::to_owned)
-        .collect::<Vec<_>>()
+fn parse_cli_args(arg_str: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    let mut chars = arg_str.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(delimiter) = quote {
+            if ch == delimiter {
+                quote = None;
+            } else if delimiter == '"' && ch == '\\' && chars.peek() == Some(&'"') {
+                current.push(chars.next().unwrap());
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                started = true;
+            }
+            '\\' if chars
+                .peek()
+                .is_some_and(|next| next.is_whitespace() || *next == '"' || *next == '\'') =>
+            {
+                current.push(chars.next().unwrap());
+                started = true;
+            }
+            ch if ch.is_whitespace() => {
+                if started {
+                    args.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            _ => {
+                current.push(ch);
+                started = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("unterminated quoted argument".into());
+    }
+    if started {
+        args.push(current);
+    }
+    Ok(args)
 }
 
-fn parse_direct_scan_args(message: &str) -> Option<Vec<String>> {
+fn dispatch_scan_args(args: Result<Vec<String>, String>, entries: &mut Vec<Entry>) {
+    match args {
+        Ok(args) => run_scan_with_args(args, entries),
+        Err(error) => entries.push(Entry {
+            role: Role::Assistant,
+            text: format!("Invalid scan arguments: {error}"),
+        }),
+    }
+}
+
+fn command_remainder<'a>(message: &'a str, command: &str) -> Option<&'a str> {
+    let rest = message.strip_prefix(command)?;
+    (rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace))
+        .then_some(rest.trim_start())
+}
+
+fn parse_direct_scan_args(message: &str) -> Option<Result<Vec<String>, String>> {
     let trimmed = message.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    if let Some(rest) = trimmed.strip_prefix("primer-scout") {
+    if let Some(rest) = command_remainder(trimmed, "primer-scout") {
         return Some(parse_cli_args(rest.trim()));
     }
 
-    if let Some(rest) = trimmed.strip_prefix("primer ") {
+    if let Some(rest) = command_remainder(trimmed, "primer") {
         let rest = rest.trim();
         if rest.starts_with('-') {
             return Some(parse_cli_args(rest));
@@ -291,26 +387,28 @@ fn parse_direct_scan_args(message: &str) -> Option<Vec<String>> {
         return Some(parse_cli_args(trimmed));
     }
 
-    if trimmed.contains("--primers") || trimmed.contains("--reference") {
-        return Some(parse_cli_args(trimmed));
-    }
-
     None
 }
 
 fn run_scan_with_args(args: Vec<String>, entries: &mut Vec<Entry>) {
-    match scanner_command().args(&args).output() {
+    match capture_process(scanner_command().args(&args)) {
         Ok(output) => {
             if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let text = summarize_output(stdout.trim(), "Scan completed.");
+                let stdout = String::from_utf8_lossy(&output.stdout.bytes);
+                let mut text = summarize_output(stdout.trim(), "Scan completed.");
+                if output.stdout.truncated {
+                    text.push_str("\n... (capture limit reached)");
+                }
                 entries.push(Entry {
                     role: Role::Assistant,
                     text,
                 });
             } else {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let text = summarize_output(stderr.trim(), "Scan failed.");
+                let stderr = String::from_utf8_lossy(&output.stderr.bytes);
+                let mut text = summarize_output(stderr.trim(), "Scan failed.");
+                if output.stderr.truncated {
+                    text.push_str("\n... (capture limit reached)");
+                }
                 entries.push(Entry {
                     role: Role::Assistant,
                     text: format!("Scan error: {text}"),
@@ -325,6 +423,73 @@ fn run_scan_with_args(args: Vec<String>, entries: &mut Vec<Entry>) {
             });
         }
     }
+}
+
+struct CapturedStream {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+struct CapturedProcess {
+    status: ExitStatus,
+    stdout: CapturedStream,
+    stderr: CapturedStream,
+}
+
+fn capture_stream(mut input: impl Read, limit: usize) -> io::Result<CapturedStream> {
+    let mut captured = CapturedStream {
+        bytes: Vec::new(),
+        truncated: false,
+    };
+    let mut buffer = [0u8; 8192];
+    loop {
+        let count = match input.read(&mut buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            break;
+        }
+        let keep = (limit - captured.bytes.len()).min(count);
+        captured.bytes.extend_from_slice(&buffer[..keep]);
+        captured.truncated |= keep < count;
+    }
+    Ok(captured)
+}
+
+fn capture_process(command: &mut Command) -> io::Result<CapturedProcess> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("stdout pipe unavailable"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("stderr pipe unavailable"))?;
+    let stdout_worker =
+        std::thread::spawn(move || capture_stream(stdout, MAX_CONSOLE_CAPTURE_BYTES));
+    let stderr_worker =
+        std::thread::spawn(move || capture_stream(stderr, MAX_CONSOLE_CAPTURE_BYTES));
+    let status = child.wait();
+    if status.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let stdout = stdout_worker
+        .join()
+        .map_err(|_| io::Error::other("stdout reader failed"))??;
+    let stderr = stderr_worker
+        .join()
+        .map_err(|_| io::Error::other("stderr reader failed"))??;
+    Ok(CapturedProcess {
+        status: status?,
+        stdout,
+        stderr,
+    })
 }
 
 fn scanner_command() -> Command {
@@ -365,7 +530,10 @@ fn summarize_output(raw: &str, fallback: &str) -> String {
         if idx > 0 {
             out.push('\n');
         }
-        out.push_str(line);
+        out.extend(
+            line.chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch }),
+        );
     }
     out
 }
@@ -588,7 +756,10 @@ fn resolve_history_path() -> PathBuf {
 }
 
 fn default_history_dir() -> PathBuf {
-    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let home = env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+        .unwrap_or_else(|| ".".into());
     PathBuf::from(home).join(HISTORY_DIR_NAME)
 }
 
@@ -598,6 +769,12 @@ fn sanitize_history_override(base_dir: &Path, raw: &str) -> Option<PathBuf> {
         return None;
     }
 
+    if candidate
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return None;
+    }
     if candidate.is_absolute() {
         return candidate.starts_with(base_dir).then_some(candidate);
     }
@@ -614,59 +791,120 @@ fn sanitize_history_override(base_dir: &Path, raw: &str) -> Option<PathBuf> {
     Some(base_dir.join(candidate))
 }
 
+fn validate_history_location(base: &Path, path: &Path) -> io::Result<()> {
+    let relative = path.strip_prefix(base).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "history path is outside its directory",
+        )
+    })?;
+    if relative.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "history path must name a file",
+        ));
+    }
+    let mut current = base.to_path_buf();
+    reject_symlink(&current)?;
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => {
+                current.push(name);
+                reject_symlink(&current)?;
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "invalid history path component",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn save_session_history(path: &Path, entries: &[Entry]) -> io::Result<()> {
+    validate_history_location(&default_history_dir(), path)?;
+    save_entries(path, entries)
+}
+
 fn load_entries(path: &Path) -> io::Result<Vec<Entry>> {
     reject_symlink(path)?;
-    let content = fs::read_to_string(path)?;
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() || meta.len() > MAX_HISTORY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session history is not a regular bounded file",
+        ));
+    }
+    let mut content = String::new();
+    fs::File::open(path)?
+        .take(MAX_HISTORY_BYTES + 1)
+        .read_to_string(&mut content)?;
+    if content.len() as u64 > MAX_HISTORY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session history exceeds the size limit",
+        ));
+    }
     let mut entries = Vec::new();
-    for line in content.lines() {
+    for (index, line) in content.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
-        if let Ok(entry) = serde_json::from_str::<Entry>(line) {
-            entries.push(entry);
-        }
+        let entry = serde_json::from_str::<Entry>(line).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid history at line {}: {error}", index + 1),
+            )
+        })?;
+        entries.push(entry);
     }
     trim_entries(&mut entries, MAX_HISTORY_ITEMS);
     Ok(entries)
 }
 
+fn history_rows(entries: &[Entry], byte_limit: u64) -> io::Result<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut written = 0u64;
+    for entry in entries.iter().rev().take(MAX_HISTORY_ITEMS) {
+        let line = serde_json::to_string(entry)
+            .map_err(|error| io::Error::other(format!("serialize history failed: {error}")))?;
+        let size = line.len() as u64 + 1;
+        if written.saturating_add(size) > byte_limit {
+            if rows.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "latest history entry exceeds size limit",
+                ));
+            }
+            break;
+        }
+        written += size;
+        rows.push(line);
+    }
+    rows.reverse();
+    Ok(rows)
+}
+
 fn save_entries(path: &Path, entries: &[Entry]) -> io::Result<()> {
+    let rows = history_rows(entries, MAX_HISTORY_BYTES)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
         secure_directory_permissions(parent)?;
     }
     reject_symlink(path)?;
-    let mut file = open_history_file(path)?;
-    for entry in entries {
-        let line = serde_json::to_string(entry)
-            .map_err(|e| io::Error::other(format!("serialize history failed: {e}")))?;
+    let (temporary, mut file) = temporary_sibling(path)?;
+    for line in rows {
         writeln!(file, "{line}")?;
     }
     file.flush()?;
+    file.sync_all()?;
+    drop(file);
+    reject_symlink(path)?;
+    fs::rename(temporary.path(), path)?;
     secure_file_permissions(path)?;
     Ok(())
-}
-
-fn open_history_file(path: &Path) -> io::Result<fs::File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)
-    }
-    #[cfg(not(unix))]
-    {
-        OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(path)
-    }
 }
 
 fn reject_symlink(path: &Path) -> io::Result<()> {
@@ -717,12 +955,28 @@ fn trim_entries(entries: &mut Vec<Entry>, max_items: usize) {
     }
 }
 
+fn enter_terminal(
+    enable: impl FnOnce() -> io::Result<()>,
+    enter_screen: impl FnOnce() -> io::Result<()>,
+    restore: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    enable()?;
+    if let Err(error) = enter_screen() {
+        let _ = restore();
+        return Err(error);
+    }
+    Ok(())
+}
+
 struct TerminalGuard;
 
 impl TerminalGuard {
     fn enter() -> io::Result<Self> {
-        enable_raw_mode()?;
-        execute!(io::stdout(), EnterAlternateScreen)?;
+        enter_terminal(
+            enable_raw_mode,
+            || execute!(io::stdout(), EnterAlternateScreen),
+            disable_raw_mode,
+        )?;
         Ok(Self)
     }
 }
@@ -739,6 +993,121 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_alternate_screen_entry_restores_terminal_mode() {
+        let restored = std::cell::Cell::new(false);
+        let result = enter_terminal(
+            || Ok(()),
+            || Err(io::Error::other("screen unavailable")),
+            || {
+                restored.set(true);
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(restored.get());
+    }
+
+    #[test]
+    fn console_arguments_preserve_quoted_spaces_and_windows_paths() {
+        let args=parse_cli_args(r#"--primers "C:\Users\Demo\panel.tsv" --reference 'folder name/ref.fa' --output report\ file.tsv"#).unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "--primers",
+                r"C:\Users\Demo\panel.tsv",
+                "--reference",
+                "folder name/ref.fa",
+                "--output",
+                "report file.tsv"
+            ]
+        );
+        assert_eq!(parse_cli_args(r#""" "a\"b""#).unwrap(), vec!["", "a\"b"]);
+        assert!(parse_cli_args("'unfinished").is_err());
+    }
+
+    #[test]
+    fn console_capture_drains_the_stream_but_keeps_only_a_bounded_prefix() {
+        let mut input = std::io::Cursor::new(vec![b'x'; 100_000]);
+        let result = capture_stream(&mut input, 32).unwrap();
+        assert_eq!(result.bytes, vec![b'x'; 32]);
+        assert!(result.truncated);
+        assert_eq!(input.position(), 100_000);
+        assert!(!summarize_output("escaped\u{1b}[0m", "empty").contains('\u{1b}'));
+    }
+
+    #[test]
+    fn console_recognizes_commands_only_at_token_boundaries() {
+        assert!(command_remainder("/scanner", "/scan").is_none());
+        assert!(parse_direct_scan_args("primer-scout-helper --reference fixture.fa").is_none());
+        assert!(parse_direct_scan_args("text mentioning --reference").is_none());
+        assert_eq!(
+            parse_direct_scan_args("primer-scout --count-only")
+                .unwrap()
+                .unwrap(),
+            vec!["--count-only"]
+        );
+    }
+
+    #[test]
+    fn history_serialization_keeps_the_newest_rows_within_the_byte_budget() {
+        let entries = [
+            Entry {
+                role: Role::User,
+                text: "first".into(),
+            },
+            Entry {
+                role: Role::Assistant,
+                text: "second".into(),
+            },
+        ];
+        let newest = serde_json::to_string(&entries[1]).unwrap();
+        assert_eq!(
+            history_rows(&entries, newest.len() as u64 + 1).unwrap(),
+            vec![newest]
+        );
+    }
+
+    #[test]
+    fn atomic_history_replacement_leaves_only_the_complete_snapshot() {
+        let root =
+            std::env::temp_dir().join(format!("primer_atomic_history_{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let file = root.join("history.ndjson");
+        save_entries(
+            &file,
+            &[Entry {
+                role: Role::User,
+                text: "old".into(),
+            }],
+        )
+        .unwrap();
+        save_entries(
+            &file,
+            &[Entry {
+                role: Role::Assistant,
+                text: "new".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(load_entries(&file).unwrap()[0].text, "new");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn corrupt_history_is_rejected_instead_of_silently_discarding_records() {
+        let path =
+            std::env::temp_dir().join(format!("primer_corrupt_history_{}", std::process::id()));
+        let contents = b"{\"role\":\"User\",\"text\":\"example\"}\n{invalid";
+        fs::write(&path, contents).unwrap();
+        let error = load_entries(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&path).unwrap(), contents);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn session_override_relative_stays_under_history_dir() {
         let base = PathBuf::from("/tmp/user/.primer-scout");
         let path = sanitize_history_override(&base, "alt.ndjson").expect("valid relative override");
@@ -750,6 +1119,30 @@ mod tests {
         let base = PathBuf::from("/tmp/user/.primer-scout");
         let path = sanitize_history_override(&base, "../secrets.txt");
         assert!(path.is_none());
+    }
+
+    #[test]
+    fn absolute_session_override_cannot_escape_with_parent_components() {
+        let base = PathBuf::from("/tmp/user/.primer-scout");
+        assert!(sanitize_history_override(&base, "/tmp/user/.primer-scout/../notes.txt").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_history_symlinks_are_rejected_before_reads_or_writes() {
+        let root =
+            std::env::temp_dir().join(format!("primer_history_symlink_{}", std::process::id()));
+        let base = root.join("history");
+        let outside = root.join("outside");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let link = base.join("redirect");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(validate_history_location(&base, &link.join("notes.ndjson")).is_err());
+        fs::remove_file(link).unwrap();
+        fs::remove_dir(base).unwrap();
+        fs::remove_dir(outside).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]

@@ -7,14 +7,17 @@ use std::env;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub mod cli;
 pub mod console;
+mod output_file;
 pub mod splash;
 pub mod update;
 
 const DEFAULT_MAX_PRIMER_FILE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_MAX_PRIMER_LINE_BYTES: usize = 32 * 1024;
+const DEFAULT_MAX_PRIMER_BASES: usize = 32 * 1024;
 const DEFAULT_MAX_FASTA_LINE_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_MAX_CONTIG_BASES: usize = 250_000_000;
 
@@ -42,6 +45,13 @@ impl Primer {
         validate_identifier(&self.name, "primer")?;
         if self.is_empty() {
             bail!("primer '{}' has zero length", self.name);
+        }
+        let limit = read_limit_from_env("PRIMER_SCOUT_MAX_PRIMER_BASES", DEFAULT_MAX_PRIMER_BASES);
+        if self.len() > limit {
+            bail!(
+                "primer '{}' exceeds safety limit of {limit} bases",
+                self.name
+            );
         }
         let consistent = self.sequence.len() == self.masks.len()
             && self.sequence.len() == self.reverse_complement.len()
@@ -108,6 +118,92 @@ impl Default for ScanOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanDetail {
+    Hits,
+    Summary,
+}
+
+/// Controls how reference symbols are interpreted without changing query normalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReferencePolicy {
+    /// Preserve the existing IUPAC intersection rule and treat unknown ASCII symbols as N.
+    #[default]
+    Compatible,
+    /// Reject reference symbols outside the supported IUPAC alphabet.
+    Strict,
+    /// Count non-concrete reference symbols as mismatches.
+    Concrete,
+}
+
+/// Controls which result rows are retained and optionally bounds detailed hits.
+/// Aggregate scans never allocate hit rows and are not subject to the collection limit.
+#[derive(Debug, Clone)]
+pub struct ScanSettings {
+    pub detail: ScanDetail,
+    pub max_hits: Option<usize>,
+    pub reference_policy: ReferencePolicy,
+}
+
+impl Default for ScanSettings {
+    fn default() -> Self {
+        Self {
+            detail: ScanDetail::Hits,
+            max_hits: None,
+            reference_policy: ReferencePolicy::Compatible,
+        }
+    }
+}
+
+enum HitBudget {
+    Unlimited,
+    Limited {
+        limit: usize,
+        remaining: AtomicUsize,
+    },
+}
+
+impl HitBudget {
+    fn new(limit: Option<usize>) -> Self {
+        match limit {
+            Some(limit) => Self::Limited {
+                limit,
+                remaining: AtomicUsize::new(limit),
+            },
+            None => Self::Unlimited,
+        }
+    }
+    fn reserve(&self) -> Result<()> {
+        if let Self::Limited { limit, remaining } = self {
+            let mut left = remaining.load(Ordering::Relaxed);
+            loop {
+                let Some(next) = left.checked_sub(1) else {
+                    bail!(
+                        "hit collection limit of {limit} exceeded; use a summary-only scan or raise the limit"
+                    );
+                };
+                match remaining.compare_exchange_weak(
+                    left,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => left = observed,
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct ScanRun<'a> {
+    options: &'a ScanOptions,
+    detail: ScanDetail,
+    budget: HitBudget,
+    reference_policy: ReferencePolicy,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Hit {
     pub file: String,
@@ -141,7 +237,7 @@ pub struct ScanResult {
 
 pub fn load_primers(path: &Path) -> Result<Vec<Primer>> {
     let mut reader = open_reader(path)?;
-    let mut line = String::new();
+    let mut line = Vec::new();
     let mut primers = Vec::new();
     let mut names = HashSet::new();
     let mut delimiter: Option<char> = None;
@@ -185,19 +281,44 @@ pub fn load_primers(path: &Path) -> Result<Vec<Primer>> {
             );
         }
 
+        let text = std::str::from_utf8(&line).with_context(|| {
+            format!(
+                "invalid UTF-8 at line {} in '{}'",
+                line_index,
+                path.display()
+            )
+        })?;
         let raw = if line_index == 1 {
-            line.strip_prefix('\u{feff}').unwrap_or(&line)
+            text.strip_prefix('\u{feff}').unwrap_or(text)
         } else {
-            &line
+            text
         };
         let trimmed = raw.trim_end_matches(['\n', '\r']).trim_matches(' ');
         if trimmed.trim().is_empty() || trimmed.trim_start().starts_with('#') {
             continue;
         }
 
-        let del = delimiter.unwrap_or_else(|| infer_delimiter(trimmed));
-        delimiter = Some(del);
-        let parts: Vec<&str> = trimmed.split(del).map(str::trim).collect();
+        let detected = infer_delimiter(trimmed);
+        if let (Some(expected), Some(actual)) = (delimiter, detected)
+            && expected != actual
+        {
+            bail!(
+                "mixed primer delimiters at line {} in '{}'",
+                line_index,
+                path.display()
+            );
+        }
+        if delimiter.is_none() {
+            delimiter = detected;
+        }
+        let del = delimiter.unwrap_or(',');
+        let parts = parse_panel_row(trimmed, del).with_context(|| {
+            format!(
+                "invalid primer row at line {} in '{}'",
+                line_index,
+                path.display()
+            )
+        })?;
         row_index += 1;
         if parts.len() > 2 {
             bail!(
@@ -208,9 +329,9 @@ pub fn load_primers(path: &Path) -> Result<Vec<Primer>> {
         }
 
         let (name_raw, seq_raw) = if parts.len() >= 2 {
-            (parts[0], parts[1])
+            (parts[0].as_str(), parts[1].as_str())
         } else {
-            ("", parts[0])
+            ("", parts[0].as_str())
         };
 
         if row_index == 1 && is_header(name_raw, seq_raw) {
@@ -252,6 +373,32 @@ pub fn scan_references(
     primers: &[Primer],
     options: &ScanOptions,
 ) -> Result<ScanResult> {
+    scan_references_with_settings(references, primers, options, &ScanSettings::default())
+}
+
+/// Aggregate all references without storing individual matching windows.
+pub fn scan_references_summary(
+    references: &[PathBuf],
+    primers: &[Primer],
+    options: &ScanOptions,
+) -> Result<ScanResult> {
+    scan_references_with_settings(
+        references,
+        primers,
+        options,
+        &ScanSettings {
+            detail: ScanDetail::Summary,
+            ..ScanSettings::default()
+        },
+    )
+}
+
+pub fn scan_references_with_settings(
+    references: &[PathBuf],
+    primers: &[Primer],
+    options: &ScanOptions,
+    settings: &ScanSettings,
+) -> Result<ScanResult> {
     if references.is_empty() {
         bail!("no reference files supplied");
     }
@@ -260,12 +407,19 @@ pub fn scan_references(
     }
 
     validate_primers(primers)?;
+    validate_reference_paths(references)?;
     let mut merged_hits = Vec::new();
     let mut summary_acc = vec![SummaryAccumulator::default(); primers.len()];
     let mut total_hits = 0u64;
 
+    let run = ScanRun {
+        options,
+        detail: settings.detail,
+        budget: HitBudget::new(settings.max_hits),
+        reference_policy: settings.reference_policy,
+    };
     for reference in references {
-        let file_result = scan_reference_file(reference, primers, options)?;
+        let file_result = scan_reference_file(reference, primers, &run)?;
         total_hits += file_result.total_hits;
         merged_hits.extend(file_result.hits);
 
@@ -274,24 +428,7 @@ pub fn scan_references(
         }
     }
 
-    merged_hits.sort_by(|a, b| {
-        (
-            &a.file,
-            &a.contig,
-            &a.primer,
-            a.start,
-            a.strand,
-            a.mismatches,
-        )
-            .cmp(&(
-                &b.file,
-                &b.contig,
-                &b.primer,
-                b.start,
-                b.strand,
-                b.mismatches,
-            ))
-    });
+    sort_hits(&mut merged_hits);
 
     let mut summary = primers
         .iter()
@@ -322,6 +459,42 @@ pub fn scan_sequence(
     primers: &[Primer],
     options: &ScanOptions,
 ) -> Result<ScanResult> {
+    scan_sequence_with_settings(
+        sequence,
+        contig_name,
+        primers,
+        options,
+        &ScanSettings::default(),
+    )
+}
+
+/// Scan a sequence without retaining individual hit rows. The summary and total
+/// are identical to the detailed scan; `hits` is empty.
+pub fn scan_sequence_summary(
+    sequence: &str,
+    contig_name: &str,
+    primers: &[Primer],
+    options: &ScanOptions,
+) -> Result<ScanResult> {
+    scan_sequence_with_settings(
+        sequence,
+        contig_name,
+        primers,
+        options,
+        &ScanSettings {
+            detail: ScanDetail::Summary,
+            ..ScanSettings::default()
+        },
+    )
+}
+
+pub fn scan_sequence_with_settings(
+    sequence: &str,
+    contig_name: &str,
+    primers: &[Primer],
+    options: &ScanOptions,
+    settings: &ScanSettings,
+) -> Result<ScanResult> {
     if primers.is_empty() {
         bail!("no primers supplied");
     }
@@ -337,7 +510,14 @@ pub fn scan_sequence(
         );
     }
 
-    let contig = scan_contig("in-memory", contig_name, sequence, primers, options)?;
+    let run = ScanRun {
+        options,
+        detail: settings.detail,
+        budget: HitBudget::new(settings.max_hits),
+        reference_policy: settings.reference_policy,
+    };
+    let mut contig = scan_contig("in-memory", contig_name, sequence, primers, &run)?;
+    sort_hits(&mut contig.hits);
 
     let mut summary = primers
         .iter()
@@ -361,17 +541,39 @@ pub fn scan_sequence(
     })
 }
 
+fn sort_hits(hits: &mut [Hit]) {
+    hits.sort_by(|a, b| {
+        (
+            &a.file,
+            &a.contig,
+            &a.primer,
+            a.start,
+            a.strand,
+            a.mismatches,
+        )
+            .cmp(&(
+                &b.file,
+                &b.contig,
+                &b.primer,
+                b.start,
+                b.strand,
+                b.mismatches,
+            ))
+    });
+}
+
 fn scan_reference_file(
     reference: &Path,
     primers: &[Primer],
-    options: &ScanOptions,
+    run: &ScanRun<'_>,
 ) -> Result<FileScanResult> {
     let mut reader = open_reader(reference)?;
     let file_name = reference.display().to_string();
-    let mut line = String::new();
+    let mut line = Vec::new();
     let mut line_index = 0usize;
     let mut contig_name: Option<String> = None;
     let mut saw_record = false;
+    let mut contig_names = HashSet::new();
     let mut sequence = String::new();
     let mut collected_hits = Vec::new();
     let mut summary_acc = vec![SummaryAccumulator::default(); primers.len()];
@@ -399,17 +601,39 @@ fn scan_reference_file(
             );
         }
 
+        let text = std::str::from_utf8(&line).with_context(|| {
+            format!(
+                "invalid UTF-8 at line {} in '{}'",
+                line_index,
+                reference.display()
+            )
+        })?;
         let raw = if line_index == 1 {
-            line.strip_prefix('\u{feff}').unwrap_or(&line)
+            text.strip_prefix('\u{feff}').unwrap_or(text)
         } else {
-            &line
+            text
         };
         let trimmed = raw.trim_end_matches(['\n', '\r']).trim();
         if let Some(header) = trimmed.strip_prefix('>') {
+            let name = parse_contig_name(header).with_context(|| {
+                format!(
+                    "invalid FASTA header at line {} in '{}'",
+                    line_index,
+                    reference.display()
+                )
+            })?;
+            if !contig_names.insert(name.clone()) {
+                bail!(
+                    "duplicate FASTA contig '{}' at line {} in '{}'",
+                    name,
+                    line_index,
+                    reference.display()
+                );
+            }
             saw_record = true;
             if let Some(current_contig) = contig_name.take() {
                 let contig_result =
-                    scan_contig(&file_name, &current_contig, &sequence, primers, options)?;
+                    scan_contig(&file_name, &current_contig, &sequence, primers, run)?;
                 total_hits += contig_result.total_hits;
                 collected_hits.extend(contig_result.hits);
                 for (acc, delta) in summary_acc.iter_mut().zip(&contig_result.summary) {
@@ -417,13 +641,7 @@ fn scan_reference_file(
                 }
                 sequence.clear();
             }
-            contig_name = Some(parse_contig_name(header).with_context(|| {
-                format!(
-                    "invalid FASTA header at line {} in '{}'",
-                    line_index,
-                    reference.display()
-                )
-            })?);
+            contig_name = Some(name);
         } else if !trimmed.is_empty() {
             if contig_name.is_none() {
                 bail!(
@@ -445,7 +663,7 @@ fn scan_reference_file(
     }
 
     if let Some(current_contig) = contig_name {
-        let contig_result = scan_contig(&file_name, &current_contig, &sequence, primers, options)?;
+        let contig_result = scan_contig(&file_name, &current_contig, &sequence, primers, run)?;
         total_hits += contig_result.total_hits;
         collected_hits.extend(contig_result.hits);
         for (acc, delta) in summary_acc.iter_mut().zip(&contig_result.summary) {
@@ -471,7 +689,7 @@ fn scan_contig(
     contig_name: &str,
     sequence: &str,
     primers: &[Primer],
-    options: &ScanOptions,
+    run: &ScanRun<'_>,
 ) -> Result<ContigScanResult> {
     if !sequence.is_ascii() || sequence.bytes().any(|base| base.is_ascii_control()) {
         bail!(
@@ -480,14 +698,12 @@ fn scan_contig(
             file_name
         );
     }
-    let sequence_bytes: Vec<u8> = sequence.bytes().map(normalize_base).collect();
-    let sequence_masks: Vec<u8> = sequence_bytes
-        .iter()
-        .copied()
-        .map(mask_or_unknown)
-        .collect();
+    let sequence_bytes: Option<Vec<u8>> =
+        (run.detail == ScanDetail::Hits).then(|| sequence.bytes().map(normalize_base).collect());
+    let sequence_masks = reference_masks(sequence, run.reference_policy)
+        .with_context(|| format!("invalid reference contig '{contig_name}' in '{file_name}'"))?;
 
-    if sequence_bytes.is_empty() {
+    if sequence_masks.is_empty() {
         return Ok(ContigScanResult {
             hits: Vec::new(),
             summary: vec![SummaryAccumulator::default(); primers.len()],
@@ -502,11 +718,11 @@ fn scan_contig(
             scan_primer_in_contig(
                 file_name,
                 contig_name,
-                &sequence_bytes,
+                sequence_bytes.as_deref(),
                 &sequence_masks,
                 primer,
                 idx,
-                options,
+                run,
             )
         })
         .collect::<Result<Vec<_>>>()?;
@@ -531,16 +747,16 @@ fn scan_contig(
 fn scan_primer_in_contig(
     file_name: &str,
     contig_name: &str,
-    sequence_bytes: &[u8],
+    sequence_bytes: Option<&[u8]>,
     sequence_masks: &[u8],
     primer: &Primer,
     primer_index: usize,
-    options: &ScanOptions,
+    run: &ScanRun<'_>,
 ) -> Result<PerPrimerContigResult> {
     if primer.is_empty() {
         bail!("primer '{}' has zero length", primer.name);
     }
-    if sequence_bytes.len() < primer.len() {
+    if sequence_masks.len() < primer.len() {
         return Ok(PerPrimerContigResult {
             primer_index,
             hits: Vec::new(),
@@ -557,26 +773,28 @@ fn scan_primer_in_contig(
         primer,
         &primer.masks,
         '+',
-        options.max_mismatches,
+        run.options.max_mismatches,
         file_name,
         contig_name,
         &mut summary,
         &mut hits,
-    );
+        &run.budget,
+    )?;
 
-    if options.scan_reverse_complement && !primer.is_palindromic {
+    if run.options.scan_reverse_complement && !primer.is_palindromic {
         scan_orientation(
             sequence_bytes,
             sequence_masks,
             primer,
             &primer.reverse_masks,
             '-',
-            options.max_mismatches,
+            run.options.max_mismatches,
             file_name,
             contig_name,
             &mut summary,
             &mut hits,
-        );
+            &run.budget,
+        )?;
     }
 
     if summary.total_hits > 0 {
@@ -592,7 +810,7 @@ fn scan_primer_in_contig(
 
 #[allow(clippy::too_many_arguments)]
 fn scan_orientation(
-    sequence_bytes: &[u8],
+    sequence_bytes: Option<&[u8]>,
     sequence_masks: &[u8],
     primer: &Primer,
     query_masks: &[u8],
@@ -602,22 +820,10 @@ fn scan_orientation(
     contig_name: &str,
     summary: &mut SummaryAccumulator,
     hits: &mut Vec<Hit>,
-) {
-    let window_len = query_masks.len();
-    let last_start = sequence_masks.len() - window_len;
-
-    for start in 0..=last_start {
-        let mut mismatches = 0usize;
-        for (offset, &query_mask) in query_masks.iter().enumerate() {
-            if (query_mask & sequence_masks[start + offset]) == 0 {
-                mismatches += 1;
-                if mismatches > max_mismatches {
-                    break;
-                }
-            }
-        }
-
-        if mismatches <= max_mismatches {
+    budget: &HitBudget,
+) -> Result<()> {
+    for (start, window) in sequence_masks.windows(query_masks.len()).enumerate() {
+        if let Some(mismatches) = window_mismatches(query_masks, window, max_mismatches) {
             summary.total_hits += 1;
             if mismatches == 0 {
                 summary.perfect_hits += 1;
@@ -628,20 +834,44 @@ fn scan_orientation(
                 summary.reverse_hits += 1;
             }
 
-            hits.push(Hit {
-                file: file_name.to_string(),
-                contig: contig_name.to_string(),
-                primer: primer.name.clone(),
-                primer_len: primer.len(),
-                start,
-                end: start + primer.len(),
-                strand,
-                mismatches,
-                matched: String::from_utf8_lossy(&sequence_bytes[start..start + primer.len()])
-                    .to_string(),
-            });
+            if let Some(bytes) = sequence_bytes {
+                budget.reserve()?;
+                hits.push(Hit {
+                    file: file_name.to_string(),
+                    contig: contig_name.to_string(),
+                    primer: primer.name.clone(),
+                    primer_len: primer.len(),
+                    start,
+                    end: start + primer.len(),
+                    strand,
+                    mismatches,
+                    matched: String::from_utf8_lossy(&bytes[start..start + primer.len()])
+                        .to_string(),
+                });
+            }
         }
     }
+    Ok(())
+}
+
+fn window_mismatches(query: &[u8], window: &[u8], limit: usize) -> Option<usize> {
+    if limit == 0 {
+        return query
+            .iter()
+            .zip(window)
+            .all(|(&q, &r)| q & r != 0)
+            .then_some(0);
+    }
+    let mut mismatches = 0;
+    for (&query_mask, &reference_mask) in query.iter().zip(window) {
+        if query_mask & reference_mask == 0 {
+            mismatches += 1;
+            if mismatches > limit {
+                return None;
+            }
+        }
+    }
+    Some(mismatches)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -695,6 +925,18 @@ fn validate_primers(primers: &[Primer]) -> Result<()> {
     Ok(())
 }
 
+fn validate_reference_paths(references: &[PathBuf]) -> Result<()> {
+    let mut seen = HashSet::new();
+    for reference in references {
+        let resolved = std::fs::canonicalize(reference)
+            .with_context(|| format!("cannot resolve reference '{}'", reference.display()))?;
+        if !seen.insert(resolved) {
+            bail!("duplicate reference input '{}'", reference.display());
+        }
+    }
+    Ok(())
+}
+
 fn parse_contig_name(header: &str) -> Result<String> {
     let name = header
         .split_whitespace()
@@ -705,8 +947,16 @@ fn parse_contig_name(header: &str) -> Result<String> {
 }
 
 fn open_reader(path: &Path) -> Result<Box<dyn BufRead + Send>> {
+    let metadata = std::fs::metadata(path)
+        .with_context(|| format!("failed to open input '{}'", path.display()))?;
+    if !metadata.is_file() {
+        bail!("input '{}' is not a regular file", path.display());
+    }
     let file =
         File::open(path).with_context(|| format!("failed to open input '{}'", path.display()))?;
+    if !file.metadata()?.is_file() {
+        bail!("input '{}' is not a regular file", path.display());
+    }
     let mut reader = BufReader::new(file);
     let gzip_magic = reader
         .fill_buf()
@@ -727,14 +977,94 @@ fn open_reader(path: &Path) -> Result<Box<dyn BufRead + Send>> {
 
 fn read_line_bounded(
     reader: &mut dyn BufRead,
-    line: &mut String,
+    line: &mut Vec<u8>,
     limit: usize,
 ) -> std::io::Result<usize> {
-    reader.take(limit.saturating_add(1) as u64).read_line(line)
+    reader
+        .take(limit.saturating_add(1) as u64)
+        .read_until(b'\n', line)
 }
 
-fn infer_delimiter(line: &str) -> char {
-    if line.contains('\t') { '\t' } else { ',' }
+fn parse_panel_row(line: &str, delimiter: char) -> Result<Vec<String>> {
+    let mut chars = line.chars().peekable();
+    let mut fields = Vec::new();
+    loop {
+        while chars
+            .peek()
+            .is_some_and(|ch| ch.is_whitespace() && *ch != delimiter)
+        {
+            chars.next();
+        }
+        let mut value = String::new();
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            let mut closed = false;
+            while let Some(ch) = chars.next() {
+                if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        value.push('"');
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    value.push(ch);
+                }
+            }
+            if !closed {
+                bail!("unterminated quoted field");
+            }
+            while chars
+                .peek()
+                .is_some_and(|ch| ch.is_whitespace() && *ch != delimiter)
+            {
+                chars.next();
+            }
+            if chars.peek().is_some_and(|ch| *ch != delimiter) {
+                bail!("unexpected text after quoted field");
+            }
+        } else {
+            while let Some(&ch) = chars.peek() {
+                if ch == delimiter {
+                    break;
+                }
+                if ch == '"' {
+                    bail!("quote in unquoted field");
+                }
+                value.push(ch);
+                chars.next();
+            }
+        }
+        fields.push(value.trim().to_string());
+        if chars.next().is_none() {
+            break;
+        }
+    }
+    Ok(fields)
+}
+
+fn infer_delimiter(line: &str) -> Option<char> {
+    let mut quoted = false;
+    let mut comma = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            if quoted && chars.peek() == Some(&'"') {
+                chars.next();
+            } else {
+                quoted = !quoted;
+            }
+        } else if !quoted {
+            if ch == '\t' {
+                return Some('\t');
+            }
+            if ch == ',' {
+                comma = true;
+            }
+        }
+    }
+    comma.then_some(',')
 }
 
 fn read_limit_from_env(name: &str, default: usize) -> usize {
@@ -756,7 +1086,7 @@ fn parse_positive_usize(value: &str) -> Option<usize> {
 fn is_header(name: &str, sequence: &str) -> bool {
     let left = name.to_ascii_lowercase();
     let right = sequence.to_ascii_lowercase();
-    (left == "name" || left == "primer" || left == "id")
+    (left.is_empty() || left == "name" || left == "primer" || left == "id")
         && (right == "sequence" || right == "primer" || right == "seq")
 }
 
@@ -771,7 +1101,12 @@ fn validate_identifier(name: &str, kind: &str) -> Result<()> {
 }
 
 fn normalize_query(raw: &str) -> Result<String> {
-    let mut normalized = String::with_capacity(raw.len());
+    let limit = read_limit_from_env("PRIMER_SCOUT_MAX_PRIMER_BASES", DEFAULT_MAX_PRIMER_BASES);
+    normalize_query_with_limit(raw, limit)
+}
+
+fn normalize_query_with_limit(raw: &str, limit: usize) -> Result<String> {
+    let mut normalized = String::with_capacity(raw.len().min(limit));
     for ch in raw.chars() {
         if ch.is_whitespace() {
             continue;
@@ -782,6 +1117,11 @@ fn normalize_query(raw: &str) -> Result<String> {
         let c = normalize_base(ch as u8) as char;
         if iupac_mask(c as u8).is_none() {
             bail!("unsupported base '{ch}' in primer sequence");
+        }
+        if normalized.len() == limit {
+            bail!(
+                "primer exceeds safety limit of {limit} bases (override with PRIMER_SCOUT_MAX_PRIMER_BASES)"
+            );
         }
         normalized.push(c);
     }
@@ -816,8 +1156,26 @@ fn normalize_base(base: u8) -> u8 {
     }
 }
 
-fn mask_or_unknown(base: u8) -> u8 {
-    iupac_mask(base).unwrap_or(0b1111)
+fn reference_masks(sequence: &str, policy: ReferencePolicy) -> Result<Vec<u8>> {
+    sequence
+        .bytes()
+        .enumerate()
+        .map(|(offset, base)| {
+            let mask = iupac_mask(base);
+            match policy {
+                ReferencePolicy::Compatible => Ok(mask.unwrap_or(0b1111)),
+                ReferencePolicy::Strict => mask.with_context(|| {
+                    format!(
+                        "unsupported reference base '{}' at offset {offset}",
+                        base as char
+                    )
+                }),
+                ReferencePolicy::Concrete => {
+                    Ok(mask.filter(|value| value.is_power_of_two()).unwrap_or(0))
+                }
+            }
+        })
+        .collect()
 }
 
 fn complement_base(base: u8) -> Option<u8> {
@@ -878,6 +1236,28 @@ mod tests {
         let id = NEXT_FIXTURE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let pid = std::process::id();
         std::env::temp_dir().join(format!("primer_scout_{pid}_{nanos}_{id}_{name}"))
+    }
+
+    #[test]
+    fn window_mismatch_paths_match_naive_counts() {
+        let masks = [1, 2, 4, 8, 3, 15, 0];
+        for &first in &masks {
+            for &second in &masks {
+                let query = [1, 3, 8];
+                let reference = [first, second, 4];
+                let expected = query
+                    .iter()
+                    .zip(reference)
+                    .filter(|(q, r)| **q & *r == 0)
+                    .count();
+                for limit in 0..=3 {
+                    assert_eq!(
+                        window_mismatches(&query, &reference, limit),
+                        (expected <= limit).then_some(expected)
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -964,9 +1344,14 @@ mod tests {
             "chr1",
             "ATGT",
             &[primer],
-            &ScanOptions {
-                max_mismatches: 1,
-                scan_reverse_complement: false,
+            &ScanRun {
+                options: &ScanOptions {
+                    max_mismatches: 1,
+                    scan_reverse_complement: false,
+                },
+                detail: ScanDetail::Hits,
+                budget: HitBudget::new(None),
+                reference_policy: ReferencePolicy::Compatible,
             },
         )
         .expect("scan contig");
@@ -1036,6 +1421,17 @@ mod tests {
         assert_eq!(without_rc.total_hits, 1);
         assert_eq!(without_rc.hits[0].strand, '+');
         assert_eq!(without_rc.summary[0].reverse_hits, 0);
+    }
+
+    #[test]
+    fn primer_length_limit_counts_bases_not_formatting_whitespace() {
+        assert_eq!(normalize_query_with_limit(" a u g ", 3).unwrap(), "ATG");
+        assert!(
+            normalize_query_with_limit("a u g c", 3)
+                .unwrap_err()
+                .to_string()
+                .contains("limit of 3")
+        );
     }
 
     #[test]
@@ -1128,10 +1524,19 @@ mod tests {
     #[test]
     fn bounded_line_read_stops_before_consuming_an_oversized_line() {
         let mut input = std::io::Cursor::new(vec![b'A'; 1_000]);
-        let mut line = String::new();
+        let mut line = Vec::new();
         assert_eq!(read_line_bounded(&mut input, &mut line, 8).unwrap(), 9);
         assert_eq!(line.len(), 9);
         assert_eq!(input.position(), 9);
+    }
+
+    #[test]
+    fn bounded_read_reports_oversize_before_interpreting_partial_utf8() {
+        let mut input = std::io::Cursor::new(vec![b'A', 0xc3, 0xa9, b'\n']);
+        let mut line = Vec::new();
+        assert_eq!(read_line_bounded(&mut input, &mut line, 1).unwrap(), 2);
+        assert_eq!(input.position(), 2);
+        assert!(std::str::from_utf8(&line).is_err());
     }
 
     #[test]
@@ -1141,6 +1546,13 @@ mod tests {
         assert_eq!(parse_contig_name("chr1 description").unwrap(), "chr1");
         let primer = Primer::from_name_and_sequence("p", "ATGC").unwrap();
         assert!(scan_sequence("ATGC", "chr\t1", &[primer], &ScanOptions::default()).is_err());
+    }
+
+    #[test]
+    fn duplicate_contig_names_are_not_ambiguous_output_coordinates() {
+        let error = fasta_text(">same one\nATGC\n>same two\nATGC\n").unwrap_err();
+        assert!(error.to_string().contains("duplicate FASTA contig"));
+        assert!(error.to_string().contains("line 3"));
     }
 
     #[test]
@@ -1165,6 +1577,41 @@ mod tests {
                 .unwrap()
                 .total_hits,
             1
+        );
+    }
+
+    #[test]
+    fn input_directories_are_rejected_before_reading() {
+        let directory = tmp_path("input-dir");
+        std::fs::create_dir(&directory).unwrap();
+        let result = load_primers(&directory);
+        std::fs::remove_dir(directory).unwrap();
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("not a regular file")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn input_named_pipes_are_rejected_without_blocking() {
+        let file = tmp_path("input-pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&file)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let result = load_primers(&file);
+        std::fs::remove_file(file).unwrap();
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("not a regular file")
         );
     }
 

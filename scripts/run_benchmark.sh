@@ -21,6 +21,7 @@ cargo build --release
 
 echo "[2/4] Generating deterministic synthetic dataset..."
 ./target/release/gen_synthetic \
+  --overwrite \
   --reference-out "$OUT_DIR/reference.fa" \
   --primers-out "$OUT_DIR/primers.tsv" \
   --bases "$BASES" \

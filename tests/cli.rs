@@ -473,3 +473,117 @@ fn closing_a_consumer_pipe_is_normal_termination() {
     assert!(output.status.success(), "{}", stderr_string(&output));
     assert!(stderr_string(&output).is_empty());
 }
+
+#[test]
+fn aggregate_cli_modes_count_a_dense_synthetic_reference_without_hit_rows() {
+    let reference = tmp_path("dense.fa");
+    let panel = tmp_path("dense.tsv");
+    std::fs::write(&reference, format!(">dense\n{}\n", "A".repeat(30_000))).unwrap();
+    std::fs::write(&panel, "name\tsequence\nsynthetic\tA\n").unwrap();
+    let output = run(&[
+        "--primers",
+        panel.to_str().unwrap(),
+        "--reference",
+        reference.to_str().unwrap(),
+        "--count-only",
+        "--no-revcomp",
+        "--max-mismatches",
+        "0",
+    ]);
+    let summary = run(&[
+        "--primers",
+        panel.to_str().unwrap(),
+        "--reference",
+        reference.to_str().unwrap(),
+        "--summary",
+        "--no-revcomp",
+        "--max-mismatches",
+        "0",
+    ]);
+    std::fs::remove_file(reference).unwrap();
+    std::fs::remove_file(panel).unwrap();
+    assert!(output.status.success());
+    assert_eq!(stdout_string(&output).trim(), "30000");
+    assert!(summary.status.success());
+    assert_eq!(stdout_string(&summary).lines().count(), 1);
+}
+
+#[test]
+fn detailed_cli_hit_limit_stops_without_emitting_partial_rows() {
+    let output = run(&[
+        "--primers",
+        "data/demo_primers.tsv",
+        "--reference",
+        "data/demo.fa",
+        "--max-hits",
+        "1",
+    ]);
+    assert!(!output.status.success());
+    assert!(stdout_string(&output).is_empty());
+    assert!(stderr_string(&output).contains("hit collection limit"));
+    let aggregate = run(&[
+        "--primers",
+        "data/demo_primers.tsv",
+        "--reference",
+        "data/demo.fa",
+        "--count-only",
+    ]);
+    assert_eq!(stdout_string(&aggregate).trim(), "27");
+}
+
+#[test]
+fn reference_policy_cli_affects_count_mode_without_changing_defaults() {
+    let reference = tmp_path("policy.fa");
+    let panel = tmp_path("policy.tsv");
+    std::fs::write(&reference, ">fixture\nAT?C\n").unwrap();
+    std::fs::write(&panel, "p\tATGC\n").unwrap();
+    let common = [
+        "--primers",
+        panel.to_str().unwrap(),
+        "--reference",
+        reference.to_str().unwrap(),
+        "--max-mismatches",
+        "0",
+        "--no-revcomp",
+        "--count-only",
+    ];
+    let default = run(&common);
+    let strict = run(&[&common[..], &["--reference-policy", "strict"]].concat());
+    let concrete = run(&[&common[..], &["--reference-policy", "concrete"]].concat());
+    std::fs::remove_file(reference).unwrap();
+    std::fs::remove_file(panel).unwrap();
+    assert_eq!(stdout_string(&default).trim(), "1");
+    assert!(!strict.status.success());
+    assert_eq!(stdout_string(&concrete).trim(), "0");
+}
+
+#[test]
+fn cli_can_write_a_new_report_file_without_overwriting_existing_data() {
+    let path = tmp_path("summary.tsv");
+    let output = run(&[
+        "--primers",
+        "data/demo_primers.tsv",
+        "--reference",
+        "data/demo.fa",
+        "--summary",
+        "--header",
+        "--output",
+        path.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", stderr_string(&output));
+    assert!(output.stdout.is_empty());
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.starts_with("primer\tprimer_len\t"));
+    let repeated = run(&[
+        "--primers",
+        "data/demo_primers.tsv",
+        "--reference",
+        "data/demo.fa",
+        "--count-only",
+        "--output",
+        path.to_str().unwrap(),
+    ]);
+    assert!(!repeated.status.success());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+    std::fs::remove_file(path).unwrap();
+}
