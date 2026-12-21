@@ -108,6 +108,17 @@ impl Default for ScanOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanDetail {
+    Hits,
+    Summary,
+}
+
+struct ScanRun<'a> {
+    options: &'a ScanOptions,
+    detail: ScanDetail,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Hit {
     pub file: String,
@@ -264,8 +275,12 @@ pub fn scan_references(
     let mut summary_acc = vec![SummaryAccumulator::default(); primers.len()];
     let mut total_hits = 0u64;
 
+    let run = ScanRun {
+        options,
+        detail: ScanDetail::Hits,
+    };
     for reference in references {
-        let file_result = scan_reference_file(reference, primers, options)?;
+        let file_result = scan_reference_file(reference, primers, &run)?;
         total_hits += file_result.total_hits;
         merged_hits.extend(file_result.hits);
 
@@ -322,6 +337,27 @@ pub fn scan_sequence(
     primers: &[Primer],
     options: &ScanOptions,
 ) -> Result<ScanResult> {
+    scan_sequence_with_detail(sequence, contig_name, primers, options, ScanDetail::Hits)
+}
+
+/// Scan a sequence without retaining individual hit rows. The summary and total
+/// are identical to the detailed scan; `hits` is empty.
+pub fn scan_sequence_summary(
+    sequence: &str,
+    contig_name: &str,
+    primers: &[Primer],
+    options: &ScanOptions,
+) -> Result<ScanResult> {
+    scan_sequence_with_detail(sequence, contig_name, primers, options, ScanDetail::Summary)
+}
+
+fn scan_sequence_with_detail(
+    sequence: &str,
+    contig_name: &str,
+    primers: &[Primer],
+    options: &ScanOptions,
+    detail: ScanDetail,
+) -> Result<ScanResult> {
     if primers.is_empty() {
         bail!("no primers supplied");
     }
@@ -337,7 +373,8 @@ pub fn scan_sequence(
         );
     }
 
-    let contig = scan_contig("in-memory", contig_name, sequence, primers, options)?;
+    let run = ScanRun { options, detail };
+    let contig = scan_contig("in-memory", contig_name, sequence, primers, &run)?;
 
     let mut summary = primers
         .iter()
@@ -364,7 +401,7 @@ pub fn scan_sequence(
 fn scan_reference_file(
     reference: &Path,
     primers: &[Primer],
-    options: &ScanOptions,
+    run: &ScanRun<'_>,
 ) -> Result<FileScanResult> {
     let mut reader = open_reader(reference)?;
     let file_name = reference.display().to_string();
@@ -409,7 +446,7 @@ fn scan_reference_file(
             saw_record = true;
             if let Some(current_contig) = contig_name.take() {
                 let contig_result =
-                    scan_contig(&file_name, &current_contig, &sequence, primers, options)?;
+                    scan_contig(&file_name, &current_contig, &sequence, primers, run)?;
                 total_hits += contig_result.total_hits;
                 collected_hits.extend(contig_result.hits);
                 for (acc, delta) in summary_acc.iter_mut().zip(&contig_result.summary) {
@@ -445,7 +482,7 @@ fn scan_reference_file(
     }
 
     if let Some(current_contig) = contig_name {
-        let contig_result = scan_contig(&file_name, &current_contig, &sequence, primers, options)?;
+        let contig_result = scan_contig(&file_name, &current_contig, &sequence, primers, run)?;
         total_hits += contig_result.total_hits;
         collected_hits.extend(contig_result.hits);
         for (acc, delta) in summary_acc.iter_mut().zip(&contig_result.summary) {
@@ -471,7 +508,7 @@ fn scan_contig(
     contig_name: &str,
     sequence: &str,
     primers: &[Primer],
-    options: &ScanOptions,
+    run: &ScanRun<'_>,
 ) -> Result<ContigScanResult> {
     if !sequence.is_ascii() || sequence.bytes().any(|base| base.is_ascii_control()) {
         bail!(
@@ -506,7 +543,7 @@ fn scan_contig(
                 &sequence_masks,
                 primer,
                 idx,
-                options,
+                run,
             )
         })
         .collect::<Result<Vec<_>>>()?;
@@ -535,7 +572,7 @@ fn scan_primer_in_contig(
     sequence_masks: &[u8],
     primer: &Primer,
     primer_index: usize,
-    options: &ScanOptions,
+    run: &ScanRun<'_>,
 ) -> Result<PerPrimerContigResult> {
     if primer.is_empty() {
         bail!("primer '{}' has zero length", primer.name);
@@ -557,25 +594,27 @@ fn scan_primer_in_contig(
         primer,
         &primer.masks,
         '+',
-        options.max_mismatches,
+        run.options.max_mismatches,
         file_name,
         contig_name,
         &mut summary,
         &mut hits,
+        run.detail,
     );
 
-    if options.scan_reverse_complement && !primer.is_palindromic {
+    if run.options.scan_reverse_complement && !primer.is_palindromic {
         scan_orientation(
             sequence_bytes,
             sequence_masks,
             primer,
             &primer.reverse_masks,
             '-',
-            options.max_mismatches,
+            run.options.max_mismatches,
             file_name,
             contig_name,
             &mut summary,
             &mut hits,
+            run.detail,
         );
     }
 
@@ -602,6 +641,7 @@ fn scan_orientation(
     contig_name: &str,
     summary: &mut SummaryAccumulator,
     hits: &mut Vec<Hit>,
+    detail: ScanDetail,
 ) {
     let window_len = query_masks.len();
     let last_start = sequence_masks.len() - window_len;
@@ -628,18 +668,20 @@ fn scan_orientation(
                 summary.reverse_hits += 1;
             }
 
-            hits.push(Hit {
-                file: file_name.to_string(),
-                contig: contig_name.to_string(),
-                primer: primer.name.clone(),
-                primer_len: primer.len(),
-                start,
-                end: start + primer.len(),
-                strand,
-                mismatches,
-                matched: String::from_utf8_lossy(&sequence_bytes[start..start + primer.len()])
-                    .to_string(),
-            });
+            if detail == ScanDetail::Hits {
+                hits.push(Hit {
+                    file: file_name.to_string(),
+                    contig: contig_name.to_string(),
+                    primer: primer.name.clone(),
+                    primer_len: primer.len(),
+                    start,
+                    end: start + primer.len(),
+                    strand,
+                    mismatches,
+                    matched: String::from_utf8_lossy(&sequence_bytes[start..start + primer.len()])
+                        .to_string(),
+                });
+            }
         }
     }
 }
@@ -964,9 +1006,12 @@ mod tests {
             "chr1",
             "ATGT",
             &[primer],
-            &ScanOptions {
-                max_mismatches: 1,
-                scan_reverse_complement: false,
+            &ScanRun {
+                options: &ScanOptions {
+                    max_mismatches: 1,
+                    scan_reverse_complement: false,
+                },
+                detail: ScanDetail::Hits,
             },
         )
         .expect("scan contig");
