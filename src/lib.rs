@@ -532,14 +532,11 @@ fn scan_contig(
             file_name
         );
     }
-    let sequence_bytes: Vec<u8> = sequence.bytes().map(normalize_base).collect();
-    let sequence_masks: Vec<u8> = sequence_bytes
-        .iter()
-        .copied()
-        .map(mask_or_unknown)
-        .collect();
+    let sequence_bytes: Option<Vec<u8>> =
+        (run.detail == ScanDetail::Hits).then(|| sequence.bytes().map(normalize_base).collect());
+    let sequence_masks: Vec<u8> = sequence.bytes().map(mask_or_unknown).collect();
 
-    if sequence_bytes.is_empty() {
+    if sequence_masks.is_empty() {
         return Ok(ContigScanResult {
             hits: Vec::new(),
             summary: vec![SummaryAccumulator::default(); primers.len()],
@@ -554,7 +551,7 @@ fn scan_contig(
             scan_primer_in_contig(
                 file_name,
                 contig_name,
-                &sequence_bytes,
+                sequence_bytes.as_deref(),
                 &sequence_masks,
                 primer,
                 idx,
@@ -583,7 +580,7 @@ fn scan_contig(
 fn scan_primer_in_contig(
     file_name: &str,
     contig_name: &str,
-    sequence_bytes: &[u8],
+    sequence_bytes: Option<&[u8]>,
     sequence_masks: &[u8],
     primer: &Primer,
     primer_index: usize,
@@ -592,7 +589,7 @@ fn scan_primer_in_contig(
     if primer.is_empty() {
         bail!("primer '{}' has zero length", primer.name);
     }
-    if sequence_bytes.len() < primer.len() {
+    if sequence_masks.len() < primer.len() {
         return Ok(PerPrimerContigResult {
             primer_index,
             hits: Vec::new(),
@@ -614,7 +611,6 @@ fn scan_primer_in_contig(
         contig_name,
         &mut summary,
         &mut hits,
-        run.detail,
     );
 
     if run.options.scan_reverse_complement && !primer.is_palindromic {
@@ -629,7 +625,6 @@ fn scan_primer_in_contig(
             contig_name,
             &mut summary,
             &mut hits,
-            run.detail,
         );
     }
 
@@ -646,7 +641,7 @@ fn scan_primer_in_contig(
 
 #[allow(clippy::too_many_arguments)]
 fn scan_orientation(
-    sequence_bytes: &[u8],
+    sequence_bytes: Option<&[u8]>,
     sequence_masks: &[u8],
     primer: &Primer,
     query_masks: &[u8],
@@ -656,7 +651,6 @@ fn scan_orientation(
     contig_name: &str,
     summary: &mut SummaryAccumulator,
     hits: &mut Vec<Hit>,
-    detail: ScanDetail,
 ) {
     let window_len = query_masks.len();
     let last_start = sequence_masks.len() - window_len;
@@ -683,7 +677,7 @@ fn scan_orientation(
                 summary.reverse_hits += 1;
             }
 
-            if detail == ScanDetail::Hits {
+            if let Some(bytes) = sequence_bytes {
                 hits.push(Hit {
                     file: file_name.to_string(),
                     contig: contig_name.to_string(),
@@ -693,7 +687,7 @@ fn scan_orientation(
                     end: start + primer.len(),
                     strand,
                     mismatches,
-                    matched: String::from_utf8_lossy(&sequence_bytes[start..start + primer.len()])
+                    matched: String::from_utf8_lossy(&bytes[start..start + primer.len()])
                         .to_string(),
                 });
             }
