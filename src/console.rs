@@ -11,12 +11,13 @@ use serde::{Deserialize, Serialize};
 use std::cmp::min;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 const MAX_HISTORY_ITEMS: usize = 300;
+const MAX_CONSOLE_CAPTURE_BYTES: usize = 64 * 1024;
 const MAX_RENDERED_ITEMS: usize = 120;
 const HISTORY_DIR_NAME: &str = ".primer-scout";
 const HISTORY_FILE_NAME: &str = "console_history.ndjson";
@@ -354,18 +355,24 @@ fn parse_direct_scan_args(message: &str) -> Option<Result<Vec<String>, String>> 
 }
 
 fn run_scan_with_args(args: Vec<String>, entries: &mut Vec<Entry>) {
-    match scanner_command().args(&args).output() {
+    match capture_process(scanner_command().args(&args)) {
         Ok(output) => {
             if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let text = summarize_output(stdout.trim(), "Scan completed.");
+                let stdout = String::from_utf8_lossy(&output.stdout.bytes);
+                let mut text = summarize_output(stdout.trim(), "Scan completed.");
+                if output.stdout.truncated {
+                    text.push_str("\n... (capture limit reached)");
+                }
                 entries.push(Entry {
                     role: Role::Assistant,
                     text,
                 });
             } else {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let text = summarize_output(stderr.trim(), "Scan failed.");
+                let stderr = String::from_utf8_lossy(&output.stderr.bytes);
+                let mut text = summarize_output(stderr.trim(), "Scan failed.");
+                if output.stderr.truncated {
+                    text.push_str("\n... (capture limit reached)");
+                }
                 entries.push(Entry {
                     role: Role::Assistant,
                     text: format!("Scan error: {text}"),
@@ -380,6 +387,73 @@ fn run_scan_with_args(args: Vec<String>, entries: &mut Vec<Entry>) {
             });
         }
     }
+}
+
+struct CapturedStream {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+struct CapturedProcess {
+    status: ExitStatus,
+    stdout: CapturedStream,
+    stderr: CapturedStream,
+}
+
+fn capture_stream(mut input: impl Read, limit: usize) -> io::Result<CapturedStream> {
+    let mut captured = CapturedStream {
+        bytes: Vec::new(),
+        truncated: false,
+    };
+    let mut buffer = [0u8; 8192];
+    loop {
+        let count = match input.read(&mut buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            break;
+        }
+        let keep = (limit - captured.bytes.len()).min(count);
+        captured.bytes.extend_from_slice(&buffer[..keep]);
+        captured.truncated |= keep < count;
+    }
+    Ok(captured)
+}
+
+fn capture_process(command: &mut Command) -> io::Result<CapturedProcess> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("stdout pipe unavailable"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("stderr pipe unavailable"))?;
+    let stdout_worker =
+        std::thread::spawn(move || capture_stream(stdout, MAX_CONSOLE_CAPTURE_BYTES));
+    let stderr_worker =
+        std::thread::spawn(move || capture_stream(stderr, MAX_CONSOLE_CAPTURE_BYTES));
+    let status = child.wait();
+    if status.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let stdout = stdout_worker
+        .join()
+        .map_err(|_| io::Error::other("stdout reader failed"))??;
+    let stderr = stderr_worker
+        .join()
+        .map_err(|_| io::Error::other("stderr reader failed"))??;
+    Ok(CapturedProcess {
+        status: status?,
+        stdout,
+        stderr,
+    })
 }
 
 fn scanner_command() -> Command {
@@ -420,7 +494,10 @@ fn summarize_output(raw: &str, fallback: &str) -> String {
         if idx > 0 {
             out.push('\n');
         }
-        out.push_str(line);
+        out.extend(
+            line.chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch }),
+        );
     }
     out
 }
@@ -809,6 +886,16 @@ mod tests {
         );
         assert_eq!(parse_cli_args(r#""" "a\"b""#).unwrap(), vec!["", "a\"b"]);
         assert!(parse_cli_args("'unfinished").is_err());
+    }
+
+    #[test]
+    fn console_capture_drains_the_stream_but_keeps_only_a_bounded_prefix() {
+        let mut input = std::io::Cursor::new(vec![b'x'; 100_000]);
+        let result = capture_stream(&mut input, 32).unwrap();
+        assert_eq!(result.bytes, vec![b'x'; 32]);
+        assert!(result.truncated);
+        assert_eq!(input.position(), 100_000);
+        assert!(!summarize_output("escaped\u{1b}[0m", "empty").contains('\u{1b}'));
     }
 
     #[test]
