@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use serde::Serialize;
 use std::ffi::OsString;
 use std::io::{self, BufWriter, Write};
@@ -7,7 +7,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use crate::{
-    PrimerSummary, ScanOptions, ScanSettings, load_primers, scan_references_summary,
+    PrimerSummary, ReferencePolicy, ScanDetail, ScanOptions, ScanSettings, load_primers,
     scan_references_with_settings,
 };
 
@@ -57,20 +57,22 @@ fn execute(cli: Cli) -> Result<()> {
         .build()
         .context("failed to create rayon thread pool")?;
 
-    let scan = pool.install(|| {
-        if cli.summary || cli.count_only {
-            scan_references_summary(&cli.references, &primers, &options)
+    let aggregate = cli.summary || cli.count_only;
+    let settings = ScanSettings {
+        detail: if aggregate {
+            ScanDetail::Summary
         } else {
-            scan_references_with_settings(
-                &cli.references,
-                &primers,
-                &options,
-                &ScanSettings {
-                    max_hits: Some(cli.max_hits.unwrap_or(DEFAULT_MAX_COLLECTED_HITS)),
-                    ..ScanSettings::default()
-                },
-            )
-        }
+            ScanDetail::Hits
+        },
+        max_hits: if aggregate {
+            None
+        } else {
+            Some(cli.max_hits.unwrap_or(DEFAULT_MAX_COLLECTED_HITS))
+        },
+        reference_policy: cli.reference_policy.into(),
+    };
+    let scan = pool.install(|| {
+        scan_references_with_settings(&cli.references, &primers, &options, &settings)
     })?;
 
     let output = if cli.count_only {
@@ -92,6 +94,23 @@ fn execute(cli: Cli) -> Result<()> {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ReferenceMode {
+    Compatible,
+    Strict,
+    Concrete,
+}
+
+impl From<ReferenceMode> for ReferencePolicy {
+    fn from(value: ReferenceMode) -> Self {
+        match value {
+            ReferenceMode::Compatible => Self::Compatible,
+            ReferenceMode::Strict => Self::Strict,
+            ReferenceMode::Concrete => Self::Concrete,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     version,
@@ -109,6 +128,11 @@ struct Cli {
     /// Allowed substitutions per hit.
     #[arg(long = "max-mismatches", short = 'k', default_value_t = 1)]
     max_mismatches: usize,
+
+    /// Reference symbols: compatible uses IUPAC intersection, strict rejects unknown bases,
+    /// and concrete counts ambiguous reference symbols as mismatches.
+    #[arg(long, value_enum, default_value = "compatible")]
+    reference_policy: ReferenceMode,
 
     /// Disable reverse-complement scanning.
     #[arg(long)]

@@ -530,3 +530,29 @@ fn detailed_cli_hit_limit_stops_without_emitting_partial_rows() {
     ]);
     assert_eq!(stdout_string(&aggregate).trim(), "27");
 }
+
+#[test]
+fn reference_policy_cli_affects_count_mode_without_changing_defaults() {
+    let reference = tmp_path("policy.fa");
+    let panel = tmp_path("policy.tsv");
+    std::fs::write(&reference, ">fixture\nAT?C\n").unwrap();
+    std::fs::write(&panel, "p\tATGC\n").unwrap();
+    let common = [
+        "--primers",
+        panel.to_str().unwrap(),
+        "--reference",
+        reference.to_str().unwrap(),
+        "--max-mismatches",
+        "0",
+        "--no-revcomp",
+        "--count-only",
+    ];
+    let default = run(&common);
+    let strict = run(&[&common[..], &["--reference-policy", "strict"]].concat());
+    let concrete = run(&[&common[..], &["--reference-policy", "concrete"]].concat());
+    std::fs::remove_file(reference).unwrap();
+    std::fs::remove_file(panel).unwrap();
+    assert_eq!(stdout_string(&default).trim(), "1");
+    assert!(!strict.status.success());
+    assert_eq!(stdout_string(&concrete).trim(), "0");
+}
