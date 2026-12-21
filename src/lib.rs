@@ -263,6 +263,24 @@ pub fn scan_references(
     primers: &[Primer],
     options: &ScanOptions,
 ) -> Result<ScanResult> {
+    scan_references_with_detail(references, primers, options, ScanDetail::Hits)
+}
+
+/// Aggregate all references without storing individual matching windows.
+pub fn scan_references_summary(
+    references: &[PathBuf],
+    primers: &[Primer],
+    options: &ScanOptions,
+) -> Result<ScanResult> {
+    scan_references_with_detail(references, primers, options, ScanDetail::Summary)
+}
+
+fn scan_references_with_detail(
+    references: &[PathBuf],
+    primers: &[Primer],
+    options: &ScanOptions,
+    detail: ScanDetail,
+) -> Result<ScanResult> {
     if references.is_empty() {
         bail!("no reference files supplied");
     }
@@ -275,10 +293,7 @@ pub fn scan_references(
     let mut summary_acc = vec![SummaryAccumulator::default(); primers.len()];
     let mut total_hits = 0u64;
 
-    let run = ScanRun {
-        options,
-        detail: ScanDetail::Hits,
-    };
+    let run = ScanRun { options, detail };
     for reference in references {
         let file_result = scan_reference_file(reference, primers, &run)?;
         total_hits += file_result.total_hits;

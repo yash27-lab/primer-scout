@@ -33,3 +33,30 @@ fn sequence_aggregation_matches_detailed_results() {
     );
     assert!(aggregate.hits.is_empty());
 }
+
+#[test]
+fn file_aggregation_preserves_counts_across_contigs_and_references() {
+    use primer_scout::{scan_references, scan_references_summary};
+    let primer = Primer::from_name_and_sequence("synthetic", "AT").unwrap();
+    let options = ScanOptions {
+        max_mismatches: 1,
+        scan_reverse_complement: true,
+    };
+    let root = std::env::temp_dir().join(format!("primer_aggregate_{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let paths = [root.join("one.fa"), root.join("two.fa")];
+    std::fs::write(&paths[0], ">one\nATATGCA\n>empty\n").unwrap();
+    std::fs::write(&paths[1], ">two\nTCATCAT\n").unwrap();
+    let detailed = scan_references(&paths, std::slice::from_ref(&primer), &options).unwrap();
+    let aggregate = scan_references_summary(&paths, &[primer], &options).unwrap();
+    assert_eq!(aggregate.total_hits, detailed.total_hits);
+    assert_eq!(
+        serde_json::to_value(&aggregate.summary).unwrap(),
+        serde_json::to_value(&detailed.summary).unwrap()
+    );
+    assert!(aggregate.hits.is_empty());
+    for path in paths {
+        std::fs::remove_file(path).unwrap();
+    }
+    std::fs::remove_dir(root).unwrap();
+}
