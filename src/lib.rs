@@ -938,8 +938,16 @@ fn parse_contig_name(header: &str) -> Result<String> {
 }
 
 fn open_reader(path: &Path) -> Result<Box<dyn BufRead + Send>> {
+    let metadata = std::fs::metadata(path)
+        .with_context(|| format!("failed to open input '{}'", path.display()))?;
+    if !metadata.is_file() {
+        bail!("input '{}' is not a regular file", path.display());
+    }
     let file =
         File::open(path).with_context(|| format!("failed to open input '{}'", path.display()))?;
+    if !file.metadata()?.is_file() {
+        bail!("input '{}' is not a regular file", path.display());
+    }
     let mut reader = BufReader::new(file);
     let gzip_magic = reader
         .fill_buf()
@@ -1539,6 +1547,41 @@ mod tests {
                 .unwrap()
                 .total_hits,
             1
+        );
+    }
+
+    #[test]
+    fn input_directories_are_rejected_before_reading() {
+        let directory = tmp_path("input-dir");
+        std::fs::create_dir(&directory).unwrap();
+        let result = load_primers(&directory);
+        std::fs::remove_dir(directory).unwrap();
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("not a regular file")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn input_named_pipes_are_rejected_without_blocking() {
+        let file = tmp_path("input-pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&file)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let result = load_primers(&file);
+        std::fs::remove_file(file).unwrap();
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("not a regular file")
         );
     }
 
