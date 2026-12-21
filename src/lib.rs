@@ -752,21 +752,8 @@ fn scan_orientation(
     hits: &mut Vec<Hit>,
     budget: &HitBudget,
 ) -> Result<()> {
-    let window_len = query_masks.len();
-    let last_start = sequence_masks.len() - window_len;
-
-    for start in 0..=last_start {
-        let mut mismatches = 0usize;
-        for (offset, &query_mask) in query_masks.iter().enumerate() {
-            if (query_mask & sequence_masks[start + offset]) == 0 {
-                mismatches += 1;
-                if mismatches > max_mismatches {
-                    break;
-                }
-            }
-        }
-
-        if mismatches <= max_mismatches {
+    for (start, window) in sequence_masks.windows(query_masks.len()).enumerate() {
+        if let Some(mismatches) = window_mismatches(query_masks, window, max_mismatches) {
             summary.total_hits += 1;
             if mismatches == 0 {
                 summary.perfect_hits += 1;
@@ -795,6 +782,26 @@ fn scan_orientation(
         }
     }
     Ok(())
+}
+
+fn window_mismatches(query: &[u8], window: &[u8], limit: usize) -> Option<usize> {
+    if limit == 0 {
+        return query
+            .iter()
+            .zip(window)
+            .all(|(&q, &r)| q & r != 0)
+            .then_some(0);
+    }
+    let mut mismatches = 0;
+    for (&query_mask, &reference_mask) in query.iter().zip(window) {
+        if query_mask & reference_mask == 0 {
+            mismatches += 1;
+            if mismatches > limit {
+                return None;
+            }
+        }
+    }
+    Some(mismatches)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1031,6 +1038,28 @@ mod tests {
         let id = NEXT_FIXTURE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let pid = std::process::id();
         std::env::temp_dir().join(format!("primer_scout_{pid}_{nanos}_{id}_{name}"))
+    }
+
+    #[test]
+    fn window_mismatch_paths_match_naive_counts() {
+        let masks = [1, 2, 4, 8, 3, 15, 0];
+        for &first in &masks {
+            for &second in &masks {
+                let query = [1, 3, 8];
+                let reference = [first, second, 4];
+                let expected = query
+                    .iter()
+                    .zip(reference)
+                    .filter(|(q, r)| **q & *r == 0)
+                    .count();
+                for limit in 0..=3 {
+                    assert_eq!(
+                        window_mismatches(&query, &reference, limit),
+                        (expected <= limit).then_some(expected)
+                    );
+                }
+            }
+        }
     }
 
     #[test]
