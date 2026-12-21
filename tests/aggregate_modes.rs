@@ -62,6 +62,25 @@ fn file_aggregation_preserves_counts_across_contigs_and_references() {
 }
 
 #[test]
+fn in_memory_hit_order_is_independent_of_panel_input_order() {
+    let first = Primer::from_name_and_sequence("a", "AT").unwrap();
+    let second = Primer::from_name_and_sequence("z", "GC").unwrap();
+    let options = ScanOptions::default();
+    let left = scan_sequence(
+        "ATGCATGC",
+        "fixture",
+        &[first.clone(), second.clone()],
+        &options,
+    )
+    .unwrap();
+    let right = scan_sequence("ATGCATGC", "fixture", &[second, first], &options).unwrap();
+    assert_eq!(
+        serde_json::to_value(left.hits).unwrap(),
+        serde_json::to_value(right.hits).unwrap()
+    );
+}
+
+#[test]
 fn detailed_hit_budget_is_shared_across_primers_and_does_not_limit_aggregation() {
     use primer_scout::{ScanDetail, ScanSettings, scan_sequence_with_settings};
     let primers = [

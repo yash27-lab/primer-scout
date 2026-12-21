@@ -377,24 +377,7 @@ pub fn scan_references_with_settings(
         }
     }
 
-    merged_hits.sort_by(|a, b| {
-        (
-            &a.file,
-            &a.contig,
-            &a.primer,
-            a.start,
-            a.strand,
-            a.mismatches,
-        )
-            .cmp(&(
-                &b.file,
-                &b.contig,
-                &b.primer,
-                b.start,
-                b.strand,
-                b.mismatches,
-            ))
-    });
+    sort_hits(&mut merged_hits);
 
     let mut summary = primers
         .iter()
@@ -481,7 +464,8 @@ pub fn scan_sequence_with_settings(
         detail: settings.detail,
         budget: HitBudget::new(settings.max_hits),
     };
-    let contig = scan_contig("in-memory", contig_name, sequence, primers, &run)?;
+    let mut contig = scan_contig("in-memory", contig_name, sequence, primers, &run)?;
+    sort_hits(&mut contig.hits);
 
     let mut summary = primers
         .iter()
@@ -503,6 +487,27 @@ pub fn scan_sequence_with_settings(
         summary,
         total_hits: contig.total_hits,
     })
+}
+
+fn sort_hits(hits: &mut [Hit]) {
+    hits.sort_by(|a, b| {
+        (
+            &a.file,
+            &a.contig,
+            &a.primer,
+            a.start,
+            a.strand,
+            a.mismatches,
+        )
+            .cmp(&(
+                &b.file,
+                &b.contig,
+                &b.primer,
+                b.start,
+                b.strand,
+                b.mismatches,
+            ))
+    });
 }
 
 fn scan_reference_file(
