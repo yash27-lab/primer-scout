@@ -145,3 +145,11 @@ fn mixed_named_row_delimiters_are_rejected_with_a_line_number() {
             .contains("mixed primer delimiters at line 2")
     );
 }
+
+#[test]
+fn a_sequence_only_header_does_not_consume_a_generated_name() {
+    let primers = panel("# generated panel\nSequence\nATGC\nGCTA\n").unwrap();
+    assert_eq!(primers.len(), 2);
+    assert_eq!(primers[0].name, "primer_0001");
+    assert_eq!(primers[1].sequence, "GCTA");
+}

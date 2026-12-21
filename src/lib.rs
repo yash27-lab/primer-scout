@@ -1069,7 +1069,7 @@ fn parse_positive_usize(value: &str) -> Option<usize> {
 fn is_header(name: &str, sequence: &str) -> bool {
     let left = name.to_ascii_lowercase();
     let right = sequence.to_ascii_lowercase();
-    (left == "name" || left == "primer" || left == "id")
+    (left.is_empty() || left == "name" || left == "primer" || left == "id")
         && (right == "sequence" || right == "primer" || right == "seq")
 }
 
