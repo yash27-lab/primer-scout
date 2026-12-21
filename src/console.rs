@@ -203,12 +203,12 @@ fn handle_message(message: String, entries: &mut Vec<Entry>) {
             return;
         }
 
-        run_scan_with_args(parse_cli_args(arg_str), entries);
+        dispatch_scan_args(parse_cli_args(arg_str), entries);
         return;
     }
 
     if let Some(args) = parse_direct_scan_args(&message) {
-        run_scan_with_args(args, entries);
+        dispatch_scan_args(args, entries);
         return;
     }
 
@@ -263,14 +263,67 @@ fn push_examples(entries: &mut Vec<Entry>) {
     });
 }
 
-fn parse_cli_args(arg_str: &str) -> Vec<String> {
-    arg_str
-        .split_whitespace()
-        .map(ToOwned::to_owned)
-        .collect::<Vec<_>>()
+fn parse_cli_args(arg_str: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    let mut chars = arg_str.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(delimiter) = quote {
+            if ch == delimiter {
+                quote = None;
+            } else if delimiter == '"' && ch == '\\' && chars.peek() == Some(&'"') {
+                current.push(chars.next().unwrap());
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                started = true;
+            }
+            '\\' if chars
+                .peek()
+                .is_some_and(|next| next.is_whitespace() || *next == '"' || *next == '\'') =>
+            {
+                current.push(chars.next().unwrap());
+                started = true;
+            }
+            ch if ch.is_whitespace() => {
+                if started {
+                    args.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            _ => {
+                current.push(ch);
+                started = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("unterminated quoted argument".into());
+    }
+    if started {
+        args.push(current);
+    }
+    Ok(args)
 }
 
-fn parse_direct_scan_args(message: &str) -> Option<Vec<String>> {
+fn dispatch_scan_args(args: Result<Vec<String>, String>, entries: &mut Vec<Entry>) {
+    match args {
+        Ok(args) => run_scan_with_args(args, entries),
+        Err(error) => entries.push(Entry {
+            role: Role::Assistant,
+            text: format!("Invalid scan arguments: {error}"),
+        }),
+    }
+}
+
+fn parse_direct_scan_args(message: &str) -> Option<Result<Vec<String>, String>> {
     let trimmed = message.trim();
     if trimmed.is_empty() {
         return None;
@@ -737,6 +790,24 @@ impl Drop for TerminalGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn console_arguments_preserve_quoted_spaces_and_windows_paths() {
+        let args=parse_cli_args(r#"--primers "C:\Users\Demo\panel.tsv" --reference 'folder name/ref.fa' --output report\ file.tsv"#).unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "--primers",
+                r"C:\Users\Demo\panel.tsv",
+                "--reference",
+                "folder name/ref.fa",
+                "--output",
+                "report file.tsv"
+            ]
+        );
+        assert_eq!(parse_cli_args(r#""" "a\"b""#).unwrap(), vec!["", "a\"b"]);
+        assert!(parse_cli_args("'unfinished").is_err());
+    }
 
     #[test]
     fn session_override_relative_stays_under_history_dir() {
