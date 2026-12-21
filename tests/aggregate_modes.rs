@@ -99,3 +99,29 @@ fn detailed_hit_budget_is_shared_across_primers_and_does_not_limit_aggregation()
     assert_eq!(result.total_hits, 4);
     assert!(result.hits.is_empty());
 }
+
+#[test]
+fn hit_budget_covers_all_input_files_not_just_each_contig() {
+    use primer_scout::{ScanDetail, ScanSettings, scan_references_with_settings};
+    let root = std::env::temp_dir().join(format!("primer_budget_{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let paths = [root.join("one.fa"), root.join("two.fa")];
+    for path in &paths {
+        std::fs::write(path, ">fixture\nAA\n").unwrap();
+    }
+    let primer = Primer::from_name_and_sequence("synthetic", "A").unwrap();
+    let options = ScanOptions {
+        max_mismatches: 0,
+        scan_reverse_complement: false,
+    };
+    let settings = ScanSettings {
+        detail: ScanDetail::Hits,
+        max_hits: Some(3),
+    };
+    let error = scan_references_with_settings(&paths, &[primer], &options, &settings).unwrap_err();
+    assert!(error.to_string().contains("limit of 3"));
+    for path in paths {
+        std::fs::remove_file(path).unwrap();
+    }
+    std::fs::remove_dir(root).unwrap();
+}

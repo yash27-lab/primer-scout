@@ -152,15 +152,22 @@ impl HitBudget {
     }
     fn reserve(&self) -> Result<()> {
         if let Self::Limited { limit, remaining } = self {
-            if remaining
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                    left.checked_sub(1)
-                })
-                .is_err()
-            {
-                bail!(
-                    "hit collection limit of {limit} exceeded; use a summary-only scan or raise the limit"
-                );
+            let mut left = remaining.load(Ordering::Relaxed);
+            loop {
+                let Some(next) = left.checked_sub(1) else {
+                    bail!(
+                        "hit collection limit of {limit} exceeded; use a summary-only scan or raise the limit"
+                    );
+                };
+                match remaining.compare_exchange_weak(
+                    left,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => left = observed,
+                }
             }
         }
         Ok(())
