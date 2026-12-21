@@ -16,6 +16,7 @@ pub mod update;
 
 const DEFAULT_MAX_PRIMER_FILE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_MAX_PRIMER_LINE_BYTES: usize = 32 * 1024;
+const DEFAULT_MAX_PRIMER_BASES: usize = 32 * 1024;
 const DEFAULT_MAX_FASTA_LINE_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_MAX_CONTIG_BASES: usize = 250_000_000;
 
@@ -43,6 +44,13 @@ impl Primer {
         validate_identifier(&self.name, "primer")?;
         if self.is_empty() {
             bail!("primer '{}' has zero length", self.name);
+        }
+        let limit = read_limit_from_env("PRIMER_SCOUT_MAX_PRIMER_BASES", DEFAULT_MAX_PRIMER_BASES);
+        if self.len() > limit {
+            bail!(
+                "primer '{}' exceeds safety limit of {limit} bases",
+                self.name
+            );
         }
         let consistent = self.sequence.len() == self.masks.len()
             && self.sequence.len() == self.reverse_complement.len()
@@ -1092,7 +1100,12 @@ fn validate_identifier(name: &str, kind: &str) -> Result<()> {
 }
 
 fn normalize_query(raw: &str) -> Result<String> {
-    let mut normalized = String::with_capacity(raw.len());
+    let limit = read_limit_from_env("PRIMER_SCOUT_MAX_PRIMER_BASES", DEFAULT_MAX_PRIMER_BASES);
+    normalize_query_with_limit(raw, limit)
+}
+
+fn normalize_query_with_limit(raw: &str, limit: usize) -> Result<String> {
+    let mut normalized = String::with_capacity(raw.len().min(limit));
     for ch in raw.chars() {
         if ch.is_whitespace() {
             continue;
@@ -1103,6 +1116,11 @@ fn normalize_query(raw: &str) -> Result<String> {
         let c = normalize_base(ch as u8) as char;
         if iupac_mask(c as u8).is_none() {
             bail!("unsupported base '{ch}' in primer sequence");
+        }
+        if normalized.len() == limit {
+            bail!(
+                "primer exceeds safety limit of {limit} bases (override with PRIMER_SCOUT_MAX_PRIMER_BASES)"
+            );
         }
         normalized.push(c);
     }
@@ -1402,6 +1420,17 @@ mod tests {
         assert_eq!(without_rc.total_hits, 1);
         assert_eq!(without_rc.hits[0].strand, '+');
         assert_eq!(without_rc.summary[0].reverse_hits, 0);
+    }
+
+    #[test]
+    fn primer_length_limit_counts_bases_not_formatting_whitespace() {
+        assert_eq!(normalize_query_with_limit(" a u g ", 3).unwrap(), "ATG");
+        assert!(
+            normalize_query_with_limit("a u g c", 3)
+                .unwrap_err()
+                .to_string()
+                .contains("limit of 3")
+        );
     }
 
     #[test]
