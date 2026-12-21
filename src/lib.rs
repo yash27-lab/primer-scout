@@ -289,8 +289,20 @@ pub fn load_primers(path: &Path) -> Result<Vec<Primer>> {
             continue;
         }
 
-        let del = delimiter.unwrap_or_else(|| infer_delimiter(trimmed));
-        delimiter = Some(del);
+        let detected = infer_delimiter(trimmed);
+        if let (Some(expected), Some(actual)) = (delimiter, detected)
+            && expected != actual
+        {
+            bail!(
+                "mixed primer delimiters at line {} in '{}'",
+                line_index,
+                path.display()
+            );
+        }
+        if delimiter.is_none() {
+            delimiter = detected;
+        }
+        let del = delimiter.unwrap_or(',');
         let parts = parse_panel_row(trimmed, del).with_context(|| {
             format!(
                 "invalid primer row at line {} in '{}'",
@@ -1015,8 +1027,27 @@ fn parse_panel_row(line: &str, delimiter: char) -> Result<Vec<String>> {
     Ok(fields)
 }
 
-fn infer_delimiter(line: &str) -> char {
-    if line.contains('\t') { '\t' } else { ',' }
+fn infer_delimiter(line: &str) -> Option<char> {
+    let mut quoted = false;
+    let mut comma = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            if quoted && chars.peek() == Some(&'"') {
+                chars.next();
+            } else {
+                quoted = !quoted;
+            }
+        } else if !quoted {
+            if ch == '\t' {
+                return Some('\t');
+            }
+            if ch == ',' {
+                comma = true;
+            }
+        }
+    }
+    comma.then_some(',')
 }
 
 fn read_limit_from_env(name: &str, default: usize) -> usize {

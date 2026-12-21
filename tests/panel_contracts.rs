@@ -128,3 +128,20 @@ fn malformed_quoted_rows_fail_at_the_physical_line() {
         assert!(error.to_string().contains("line 2"));
     }
 }
+
+#[test]
+fn unnamed_rows_do_not_lock_the_delimiter_before_named_rows() {
+    let panel = panel("ATGC\nalpha\tGCTA\n").unwrap();
+    assert_eq!(panel[0].name, "primer_0001");
+    assert_eq!(panel[1].name, "alpha");
+}
+
+#[test]
+fn mixed_named_row_delimiters_are_rejected_with_a_line_number() {
+    let error = panel("alpha\tATGC\nbeta,GCTA\n").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("mixed primer delimiters at line 2")
+    );
+}
