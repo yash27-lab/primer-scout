@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use serde::Serialize;
 use std::ffi::OsString;
+use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -40,6 +41,17 @@ where
 }
 
 fn execute(cli: Cli) -> Result<()> {
+    let output_path = cli.output.as_ref().filter(|path| path.as_os_str() != "-");
+    if let Some(path) = output_path {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => bail!("output '{}' already exists", path.display()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("cannot inspect output '{}'", path.display()));
+            }
+        }
+    }
     let primers = load_primers(&cli.primers)
         .with_context(|| format!("failed loading primers from '{}'", cli.primers.display()))?;
 
@@ -75,6 +87,14 @@ fn execute(cli: Cli) -> Result<()> {
         scan_references_with_settings(&cli.references, &primers, &options, &settings)
     })?;
 
+    if let Some(path) = output_path {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .with_context(|| format!("cannot create output '{}'", path.display()))?;
+        return emit_result(&mut BufWriter::new(file), &scan, &cli);
+    }
     let mut out = BufWriter::new(io::stdout().lock());
     let output = emit_result(&mut out, &scan, &cli);
     match output {
@@ -136,6 +156,10 @@ struct Cli {
     /// Emit one JSON object per line instead of TSV.
     #[arg(long)]
     json: bool,
+
+    /// Write to a new output file instead of stdout. Existing files are never overwritten.
+    #[arg(long, value_name = "FILE")]
+    output: Option<PathBuf>,
 
     /// Include column headings in hit or summary TSV output.
     #[arg(long, conflicts_with_all = ["json", "count_only"])]

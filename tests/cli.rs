@@ -556,3 +556,34 @@ fn reference_policy_cli_affects_count_mode_without_changing_defaults() {
     assert!(!strict.status.success());
     assert_eq!(stdout_string(&concrete).trim(), "0");
 }
+
+#[test]
+fn cli_can_write_a_new_report_file_without_overwriting_existing_data() {
+    let path = tmp_path("summary.tsv");
+    let output = run(&[
+        "--primers",
+        "data/demo_primers.tsv",
+        "--reference",
+        "data/demo.fa",
+        "--summary",
+        "--header",
+        "--output",
+        path.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", stderr_string(&output));
+    assert!(output.stdout.is_empty());
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.starts_with("primer\tprimer_len\t"));
+    let repeated = run(&[
+        "--primers",
+        "data/demo_primers.tsv",
+        "--reference",
+        "data/demo.fa",
+        "--count-only",
+        "--output",
+        path.to_str().unwrap(),
+    ]);
+    assert!(!repeated.status.success());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+    std::fs::remove_file(path).unwrap();
+}
