@@ -18,6 +18,8 @@ use std::time::Duration;
 
 const MAX_HISTORY_ITEMS: usize = 300;
 const MAX_CONSOLE_CAPTURE_BYTES: usize = 64 * 1024;
+const MAX_HISTORY_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_COMMAND_BYTES: usize = 16 * 1024;
 const MAX_RENDERED_ITEMS: usize = 120;
 const HISTORY_DIR_NAME: &str = ".primer-scout";
 const HISTORY_FILE_NAME: &str = "console_history.ndjson";
@@ -50,11 +52,22 @@ struct Entry {
 
 pub fn run(command_name: &str, update_info: Option<&UpdateInfo>) -> io::Result<()> {
     let history_path = resolve_history_path();
-    let mut entries = load_entries(&history_path).unwrap_or_default();
-
+    let (mut entries, save_enabled) = match load_entries(&history_path) {
+        Ok(entries) => (entries, true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (Vec::new(), true),
+        Err(_) => {
+            let mut entries = Vec::new();
+            push_beginner_banner(&mut entries);
+            entries.push(Entry {
+                role: Role::System,
+                text: "Saved history could not be read. This session will not overwrite it.".into(),
+            });
+            (entries, false)
+        }
+    };
     if entries.is_empty() {
         push_beginner_banner(&mut entries);
-    } else {
+    } else if save_enabled {
         entries.push(Entry {
             role: Role::System,
             text: "Previous session restored.".to_string(),
@@ -91,15 +104,24 @@ pub fn run(command_name: &str, update_info: Option<&UpdateInfo>) -> io::Result<(
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             entries.push(Entry {
                 role: Role::System,
-                text: "Session saved. Bye.".to_string(),
+                text: if save_enabled {
+                    "Session saved. Bye."
+                } else {
+                    "Existing history kept. Bye."
+                }
+                .to_string(),
             });
-            save_entries(&history_path, &entries)?;
+            if save_enabled {
+                save_entries(&history_path, &entries)?;
+            }
             break;
         }
 
         match key.code {
             KeyCode::Char(ch) => {
-                input.push(ch);
+                if input.len().saturating_add(ch.len_utf8()) <= MAX_COMMAND_BYTES {
+                    input.push(ch);
+                }
             }
             KeyCode::Backspace => {
                 input.pop();
@@ -115,15 +137,24 @@ pub fn run(command_name: &str, update_info: Option<&UpdateInfo>) -> io::Result<(
                 if submitted == "x" || submitted.eq_ignore_ascii_case("/exit") {
                     entries.push(Entry {
                         role: Role::System,
-                        text: "Session saved. Bye.".to_string(),
+                        text: if save_enabled {
+                            "Session saved. Bye."
+                        } else {
+                            "Existing history kept. Bye."
+                        }
+                        .to_string(),
                     });
-                    save_entries(&history_path, &entries)?;
+                    if save_enabled {
+                        save_entries(&history_path, &entries)?;
+                    }
                     break;
                 }
 
                 handle_message(submitted, &mut entries);
                 trim_entries(&mut entries, MAX_HISTORY_ITEMS);
-                save_entries(&history_path, &entries)?;
+                if save_enabled {
+                    save_entries(&history_path, &entries)?;
+                }
             }
             _ => {}
         }
@@ -748,15 +779,35 @@ fn sanitize_history_override(base_dir: &Path, raw: &str) -> Option<PathBuf> {
 
 fn load_entries(path: &Path) -> io::Result<Vec<Entry>> {
     reject_symlink(path)?;
-    let content = fs::read_to_string(path)?;
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() || meta.len() > MAX_HISTORY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session history is not a regular bounded file",
+        ));
+    }
+    let mut content = String::new();
+    fs::File::open(path)?
+        .take(MAX_HISTORY_BYTES + 1)
+        .read_to_string(&mut content)?;
+    if content.len() as u64 > MAX_HISTORY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session history exceeds the size limit",
+        ));
+    }
     let mut entries = Vec::new();
-    for line in content.lines() {
+    for (index, line) in content.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
-        if let Ok(entry) = serde_json::from_str::<Entry>(line) {
-            entries.push(entry);
-        }
+        let entry = serde_json::from_str::<Entry>(line).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid history at line {}: {error}", index + 1),
+            )
+        })?;
+        entries.push(entry);
     }
     trim_entries(&mut entries, MAX_HISTORY_ITEMS);
     Ok(entries)
@@ -909,6 +960,18 @@ mod tests {
                 .unwrap(),
             vec!["--count-only"]
         );
+    }
+
+    #[test]
+    fn corrupt_history_is_rejected_instead_of_silently_discarding_records() {
+        let path =
+            std::env::temp_dir().join(format!("primer_corrupt_history_{}", std::process::id()));
+        let contents = b"{\"role\":\"User\",\"text\":\"example\"}\n{invalid";
+        fs::write(&path, contents).unwrap();
+        let error = load_entries(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&path).unwrap(), contents);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
