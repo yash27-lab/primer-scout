@@ -955,12 +955,28 @@ fn trim_entries(entries: &mut Vec<Entry>, max_items: usize) {
     }
 }
 
+fn enter_terminal(
+    enable: impl FnOnce() -> io::Result<()>,
+    enter_screen: impl FnOnce() -> io::Result<()>,
+    restore: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    enable()?;
+    if let Err(error) = enter_screen() {
+        let _ = restore();
+        return Err(error);
+    }
+    Ok(())
+}
+
 struct TerminalGuard;
 
 impl TerminalGuard {
     fn enter() -> io::Result<Self> {
-        enable_raw_mode()?;
-        execute!(io::stdout(), EnterAlternateScreen)?;
+        enter_terminal(
+            enable_raw_mode,
+            || execute!(io::stdout(), EnterAlternateScreen),
+            disable_raw_mode,
+        )?;
         Ok(Self)
     }
 }
@@ -975,6 +991,21 @@ impl Drop for TerminalGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_alternate_screen_entry_restores_terminal_mode() {
+        let restored = std::cell::Cell::new(false);
+        let result = enter_terminal(
+            || Ok(()),
+            || Err(io::Error::other("screen unavailable")),
+            || {
+                restored.set(true);
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(restored.get());
+    }
 
     #[test]
     fn console_arguments_preserve_quoted_spaces_and_windows_paths() {
