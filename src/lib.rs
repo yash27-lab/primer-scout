@@ -291,7 +291,13 @@ pub fn load_primers(path: &Path) -> Result<Vec<Primer>> {
 
         let del = delimiter.unwrap_or_else(|| infer_delimiter(trimmed));
         delimiter = Some(del);
-        let parts: Vec<&str> = trimmed.split(del).map(str::trim).collect();
+        let parts = parse_panel_row(trimmed, del).with_context(|| {
+            format!(
+                "invalid primer row at line {} in '{}'",
+                line_index,
+                path.display()
+            )
+        })?;
         row_index += 1;
         if parts.len() > 2 {
             bail!(
@@ -302,9 +308,9 @@ pub fn load_primers(path: &Path) -> Result<Vec<Primer>> {
         }
 
         let (name_raw, seq_raw) = if parts.len() >= 2 {
-            (parts[0], parts[1])
+            (parts[0].as_str(), parts[1].as_str())
         } else {
-            ("", parts[0])
+            ("", parts[0].as_str())
         };
 
         if row_index == 1 && is_header(name_raw, seq_raw) {
@@ -948,6 +954,65 @@ fn read_line_bounded(
     reader
         .take(limit.saturating_add(1) as u64)
         .read_until(b'\n', line)
+}
+
+fn parse_panel_row(line: &str, delimiter: char) -> Result<Vec<String>> {
+    let mut chars = line.chars().peekable();
+    let mut fields = Vec::new();
+    loop {
+        while chars
+            .peek()
+            .is_some_and(|ch| ch.is_whitespace() && *ch != delimiter)
+        {
+            chars.next();
+        }
+        let mut value = String::new();
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            let mut closed = false;
+            while let Some(ch) = chars.next() {
+                if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        value.push('"');
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    value.push(ch);
+                }
+            }
+            if !closed {
+                bail!("unterminated quoted field");
+            }
+            while chars
+                .peek()
+                .is_some_and(|ch| ch.is_whitespace() && *ch != delimiter)
+            {
+                chars.next();
+            }
+            if chars.peek().is_some_and(|ch| *ch != delimiter) {
+                bail!("unexpected text after quoted field");
+            }
+        } else {
+            while let Some(&ch) = chars.peek() {
+                if ch == delimiter {
+                    break;
+                }
+                if ch == '"' {
+                    bail!("quote in unquoted field");
+                }
+                value.push(ch);
+                chars.next();
+            }
+        }
+        fields.push(value.trim().to_string());
+        if chars.next().is_none() {
+            break;
+        }
+    }
+    Ok(fields)
 }
 
 fn infer_delimiter(line: &str) -> char {

@@ -108,3 +108,23 @@ fn panel(text: &str) -> anyhow::Result<Vec<Primer>> {
     std::fs::remove_file(path)?;
     result
 }
+
+#[test]
+fn quoted_csv_preserves_commas_and_escaped_quotes_in_names() {
+    let primers =
+        panel("name,sequence\n\"alpha, beta\",\"ATGC\"\n\"gamma \"\"quoted\"\"\",GCTA\n").unwrap();
+    assert_eq!(primers[0].name, "alpha, beta");
+    assert_eq!(primers[1].name, "gamma \"quoted\"");
+    assert_eq!(primers[0].sequence, "ATGC");
+}
+
+#[test]
+fn malformed_quoted_rows_fail_at_the_physical_line() {
+    for text in [
+        "name,sequence\n\"unterminated,ATGC\n",
+        "name,sequence\n\"alpha\"junk,ATGC\n",
+    ] {
+        let error = panel(text).unwrap_err();
+        assert!(error.to_string().contains("line 2"));
+    }
+}
