@@ -6,9 +6,13 @@ use std::io::{self, BufWriter, Write};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
-use crate::{PrimerSummary, ScanOptions, load_primers, scan_references, scan_references_summary};
+use crate::{
+    PrimerSummary, ScanOptions, ScanSettings, load_primers, scan_references_summary,
+    scan_references_with_settings,
+};
 
 const MAX_THREAD_MULTIPLIER: usize = 4;
+const DEFAULT_MAX_COLLECTED_HITS: usize = 1_000_000;
 
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
@@ -57,7 +61,15 @@ fn execute(cli: Cli) -> Result<()> {
         if cli.summary || cli.count_only {
             scan_references_summary(&cli.references, &primers, &options)
         } else {
-            scan_references(&cli.references, &primers, &options)
+            scan_references_with_settings(
+                &cli.references,
+                &primers,
+                &options,
+                &ScanSettings {
+                    max_hits: Some(cli.max_hits.unwrap_or(DEFAULT_MAX_COLLECTED_HITS)),
+                    ..ScanSettings::default()
+                },
+            )
         }
     })?;
 
@@ -117,6 +129,10 @@ struct Cli {
     /// Output only total number of hits.
     #[arg(long)]
     count_only: bool,
+
+    /// Maximum retained hit rows (default: 1000000). Use summary or count-only for denser scans.
+    #[arg(long, conflicts_with_all = ["summary", "count_only"])]
+    max_hits: Option<usize>,
 
     /// Number of worker threads.
     #[arg(long, default_value_t = default_threads(), value_parser = parse_threads)]

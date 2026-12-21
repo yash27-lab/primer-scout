@@ -507,3 +507,26 @@ fn aggregate_cli_modes_count_a_dense_synthetic_reference_without_hit_rows() {
     assert!(summary.status.success());
     assert_eq!(stdout_string(&summary).lines().count(), 1);
 }
+
+#[test]
+fn detailed_cli_hit_limit_stops_without_emitting_partial_rows() {
+    let output = run(&[
+        "--primers",
+        "data/demo_primers.tsv",
+        "--reference",
+        "data/demo.fa",
+        "--max-hits",
+        "1",
+    ]);
+    assert!(!output.status.success());
+    assert!(stdout_string(&output).is_empty());
+    assert!(stderr_string(&output).contains("hit collection limit"));
+    let aggregate = run(&[
+        "--primers",
+        "data/demo_primers.tsv",
+        "--reference",
+        "data/demo.fa",
+        "--count-only",
+    ]);
+    assert_eq!(stdout_string(&aggregate).trim(), "27");
+}
