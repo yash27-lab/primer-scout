@@ -1,30 +1,36 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use std::fs::File;
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    if args.primer_len == 0 {
-        bail!("--primer-len must be > 0");
-    }
-    if args.bases <= args.primer_len {
-        bail!("--bases must be greater than --primer-len");
-    }
-    if args.primer_count == 0 {
-        bail!("--primer-count must be > 0");
-    }
+    validate_args(&args)?;
 
     let mut rng = XorShift64::new(args.seed);
     let sequence = generate_sequence(args.bases, &mut rng);
-    write_fasta(&args.reference_out, "synthetic_chr1", &sequence)?;
+    write_fasta(
+        &args.reference_out,
+        "synthetic_chr1",
+        &sequence,
+        args.overwrite,
+    )?;
+    if fs::canonicalize(&args.reference_out)
+        .ok()
+        .is_some_and(|reference| {
+            fs::canonicalize(&args.primers_out).ok().as_ref() == Some(&reference)
+        })
+    {
+        bail!("reference and primer output paths must be different");
+    }
     write_primers(
         &args.primers_out,
         &sequence,
         args.primer_count,
         args.primer_len,
         &mut rng,
+        args.overwrite,
     )?;
     Ok(())
 }
@@ -53,6 +59,62 @@ struct Args {
 
     #[arg(long, default_value_t = 42)]
     seed: u64,
+
+    /// Replace previously generated regular files explicitly.
+    #[arg(long)]
+    overwrite: bool,
+}
+
+fn validate_args(args: &Args) -> Result<()> {
+    if args.primer_len == 0 {
+        bail!("--primer-len must be > 0");
+    }
+    if args.bases < args.primer_len {
+        bail!("--bases must be at least --primer-len");
+    }
+    if args.primer_count == 0 {
+        bail!("--primer-count must be > 0");
+    }
+    if args.reference_out == args.primers_out
+        || fs::canonicalize(&args.reference_out)
+            .ok()
+            .is_some_and(|path| fs::canonicalize(&args.primers_out).ok().as_ref() == Some(&path))
+    {
+        bail!("reference and primer output paths must be different");
+    }
+    for path in [&args.reference_out, &args.primers_out] {
+        check_output(path, args.overwrite)?;
+    }
+    Ok(())
+}
+
+fn check_output(path: &PathBuf, overwrite: bool) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
+            bail!("output '{}' is not a regular file", path.display())
+        }
+        Ok(_) if !overwrite => bail!(
+            "output '{}' already exists; use --overwrite to replace it",
+            path.display()
+        ),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn open_generated(path: &PathBuf, overwrite: bool) -> Result<File> {
+    check_output(path, overwrite)?;
+    let mut options = OpenOptions::new();
+    options.write(true);
+    if overwrite {
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    options
+        .open(path)
+        .with_context(|| format!("failed to create '{}'", path.display()))
 }
 
 fn generate_sequence(len: usize, rng: &mut XorShift64) -> Vec<u8> {
@@ -64,14 +126,13 @@ fn generate_sequence(len: usize, rng: &mut XorShift64) -> Vec<u8> {
     out
 }
 
-fn write_fasta(path: &PathBuf, contig_name: &str, sequence: &[u8]) -> Result<()> {
+fn write_fasta(path: &PathBuf, contig_name: &str, sequence: &[u8], overwrite: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory '{}'", parent.display()))?;
     }
 
-    let file =
-        File::create(path).with_context(|| format!("failed to create '{}'", path.display()))?;
+    let file = open_generated(path, overwrite)?;
     let mut writer = BufWriter::new(file);
     writeln!(writer, ">{contig_name}")?;
     for chunk in sequence.chunks(80) {
@@ -87,14 +148,14 @@ fn write_primers(
     primer_count: usize,
     primer_len: usize,
     rng: &mut XorShift64,
+    overwrite: bool,
 ) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory '{}'", parent.display()))?;
     }
 
-    let file =
-        File::create(path).with_context(|| format!("failed to create '{}'", path.display()))?;
+    let file = open_generated(path, overwrite)?;
     let mut writer = BufWriter::new(file);
     writeln!(writer, "name\tsequence")?;
 
@@ -168,9 +229,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn generator_protects_existing_files_and_accepts_a_single_window() {
+        let reference = fixture();
+        let primers = fixture();
+        let args = Args {
+            reference_out: reference.clone(),
+            primers_out: primers.clone(),
+            bases: 4,
+            primer_count: 1,
+            primer_len: 4,
+            seed: 42,
+            overwrite: false,
+        };
+        assert!(validate_args(&args).is_ok());
+        write_fasta(&reference, "fixture", b"ATGC", false).unwrap();
+        let original = std::fs::read(&reference).unwrap();
+        assert!(write_fasta(&reference, "fixture", b"AAAA", false).is_err());
+        assert_eq!(std::fs::read(&reference).unwrap(), original);
+        write_primers(&primers, b"ATGC", 1, 4, &mut XorShift64::new(42), false).unwrap();
+        std::fs::remove_file(reference).unwrap();
+        std::fs::remove_file(primers).unwrap();
+    }
+
+    #[test]
     fn terminal_window() {
         let path = fixture();
-        write_primers(&path, b"AC", 100, 1, &mut XorShift64::new(42)).unwrap();
+        write_primers(&path, b"AC", 100, 1, &mut XorShift64::new(42), false).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         assert_eq!(text.lines().next(), Some("name\tsequence"));
@@ -186,7 +270,7 @@ mod tests {
     #[test]
     fn fasta_wrapping() {
         let path = fixture();
-        write_fasta(&path, "test", &[b'A'; 81]).unwrap();
+        write_fasta(&path, "test", &[b'A'; 81], false).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         let lines: Vec<_> = text.lines().collect();
