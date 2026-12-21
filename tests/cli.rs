@@ -473,3 +473,37 @@ fn closing_a_consumer_pipe_is_normal_termination() {
     assert!(output.status.success(), "{}", stderr_string(&output));
     assert!(stderr_string(&output).is_empty());
 }
+
+#[test]
+fn aggregate_cli_modes_count_a_dense_synthetic_reference_without_hit_rows() {
+    let reference = tmp_path("dense.fa");
+    let panel = tmp_path("dense.tsv");
+    std::fs::write(&reference, format!(">dense\n{}\n", "A".repeat(30_000))).unwrap();
+    std::fs::write(&panel, "name\tsequence\nsynthetic\tA\n").unwrap();
+    let output = run(&[
+        "--primers",
+        panel.to_str().unwrap(),
+        "--reference",
+        reference.to_str().unwrap(),
+        "--count-only",
+        "--no-revcomp",
+        "--max-mismatches",
+        "0",
+    ]);
+    let summary = run(&[
+        "--primers",
+        panel.to_str().unwrap(),
+        "--reference",
+        reference.to_str().unwrap(),
+        "--summary",
+        "--no-revcomp",
+        "--max-mismatches",
+        "0",
+    ]);
+    std::fs::remove_file(reference).unwrap();
+    std::fs::remove_file(panel).unwrap();
+    assert!(output.status.success());
+    assert_eq!(stdout_string(&output).trim(), "30000");
+    assert!(summary.status.success());
+    assert_eq!(stdout_string(&summary).lines().count(), 1);
+}

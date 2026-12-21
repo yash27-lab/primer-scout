@@ -6,7 +6,7 @@ use std::io::{self, BufWriter, Write};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
-use crate::{PrimerSummary, ScanOptions, load_primers, scan_references};
+use crate::{PrimerSummary, ScanOptions, load_primers, scan_references, scan_references_summary};
 
 const MAX_THREAD_MULTIPLIER: usize = 4;
 
@@ -53,7 +53,13 @@ fn execute(cli: Cli) -> Result<()> {
         .build()
         .context("failed to create rayon thread pool")?;
 
-    let scan = pool.install(|| scan_references(&cli.references, &primers, &options))?;
+    let scan = pool.install(|| {
+        if cli.summary || cli.count_only {
+            scan_references_summary(&cli.references, &primers, &options)
+        } else {
+            scan_references(&cli.references, &primers, &options)
+        }
+    })?;
 
     let output = if cli.count_only {
         emit_count(scan.total_hits, cli.json)
